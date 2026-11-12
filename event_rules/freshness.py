@@ -104,6 +104,8 @@ WEIGHTS = {
     "clarify_deny_runup": 4.5, "clarify_deny": 1.0, "clarify_confirm": 1.5,
     "selfreport_q_big": 4.5, "selfreport_q_both": 1.0,              # 季自結 EPS 較上季或去年同季 ≥50% (兩者都 ≥50% 再加)
     "leader_expansion": 5.0,                                         # 台系龍頭/熱門股傳出跨入新產品線 (台積電 3D DRAM/記憶體)：傳聞也要看，同一檔當天併成一則
+    "ceo_change": 5.0,                                               # 美系巨頭 CEO/董事長 去留：撤換/接班/臨時執行長/辭任 (輝達董事會擬撤換黃仁勳)；方向空；與醜聞分開成一則
+    "foreign_scandal_followup": 2.0,                                 # 同一人醜聞前 3 天已出現過 → 後續報導降權 (使用者：推的都是舊緋聞)
     "foreign_scandal": 4.5,                                          # 美系巨頭/政要本人的醜聞、間諜、國會傳喚、董事會調查 (黃仁勳共諜案)；方向空
     "sec_catalyst": 5.0,                                             # 沒有台股主角的重大資安事件/國家級資安投資 (幣安被駭、日本砸 100 億日圓迎戰 AI 網攻)：資安族群受惠；方向多
     "rival_breakthrough": 4.0,                                       # 國外競爭者技術突破/量產領先，衝擊台股題材 (長鑫 4F² DRAM)；方向空
@@ -169,6 +171,7 @@ RIVAL_NOT_RE = re.compile(r"待突破|成.{0,4}突破關鍵|瓶頸|受制|尚未
 EXPAND_RE = re.compile(r"(進軍|跨足|跨入|切入|揮軍|擬產|擬生產|跨領域).{0,10}(記憶體|HBM|DRAM|面板|電動車|機器人|衛星|AI晶片|ASIC|晶圓代工|封測|CPO|矽光子|資料中心|電力|儲能|生技|無人機|半導體|AI伺服器|光通訊)|"
                        r"(記憶體|HBM|DRAM|面板|電動車|機器人|衛星|晶圓代工|封測|CPO|矽光子|半導體|光通訊).{0,6}(新賽道|新事業|新戰場)")
 EXPAND_NOT_RE = re.compile(r"供應商|供應鏈|受惠|概念股|客戶|訂單|採用|出貨|擴產|產能|設備|材料|法說|財報|營收|股價|目標價|評等|漲停|大漲|重挫|億元")   # 本業範圍內的消息不算跨入
+CEO_RE = re.compile(r"撤換|去留|接班人?|接替|繼任|卸任|換帥|臨時執行長|(執行長|CEO|董事長|創辦人).{0,8}(下台|辭職|請辭|辭任|被炒|遭炒|解職|解雇|換人)|(下台|辭職|請辭|辭任).{0,6}(執行長|CEO|董事長)")
 SCANDAL_RE = re.compile(r"間諜|共諜|醜聞|婚外情|國會.{0,8}(說明|作證|傳喚|聽證)|董事會.{0,8}調查|遭.{0,6}(起訴|逮捕|拘留|調查|搜索)|(執行長|CEO|董事長|創辦人).{0,8}(請辭|下台|辭職|遭撤換)|涉貪|洗錢|走私|內線")
 SEC_EVENT_RE = re.compile(r"遭駭|被駭|駭客|網攻|網路攻擊|資安事件|資料外洩|個資外洩|勒索|遭竊|盜轉|資安(預算|投資|監控|法|戰略|韌性)|資安.{0,6}(砸|投入|擴大)")
 SEC_SCALE_RE = re.compile(r"\d+\s*(億|兆)|萬人|萬筆|史上|最大|全球|國家|政府|央行|監管|金管會|擴大|全面|緊急|凍結")
@@ -391,6 +394,9 @@ def _index(ev: pd.DataFrame, mk: Market):
             ev["day"], ev["tag_list"], ev["ttag_list"], ev["ent_list"], ev["stock_list"], ev["tw_list"],
             ev["theme_list"], ev["ttheme_list"], ev["title"], ev["source"]):
         o = d.toordinal()
+        if src not in ("重訊", "月營收", "法說會", "申報轉讓") and not tw and ({"美系巨頭", "政要"} & set(ents)) and SCANDAL_RE.search(title):
+            who = next((m.group(0) for m in re.finditer(R.ENTITIES["政要"], title)), None) or next((m.group(0) for m in re.finditer(R.ENTITIES["美系巨頭"], title)), "巨頭")
+            days[("X", who, "醜聞")].add(o)             # 醜聞連環報導：前幾天已有同一人的，後續降權
         if src == "重訊" and RAISE_TAGS & set(tags):
             for s in stocks:
                 days[("M", s, "籌資")].add(o)      # 籌資重訊：媒體的增資報導要對得上它才算
@@ -634,11 +640,21 @@ def score(ev: pd.DataFrame, start: str, mk: Market) -> pd.DataFrame:
                 partner = partner or f"{lead[0]}|跨業"
                 s += W["leader_expansion"]; why.append(f"龍頭/熱門股跨入新產品線 ({EXPAND_RE.search(r.title)[0]}) +{W['leader_expansion']}")
         # ---- 美系巨頭/政要本人的醜聞、間諜、國會傳喚、董事會調查 (使用者 2026-11-09：黃仁勳共諜案沒抓到)：沒有台股主角也要，方向空
-        if news_like and not r.tw and ({"美系巨頭", "政要"} & set(r.ent_list)) and SCANDAL_RE.search(r.title) and "疑問句" not in r.modifiers:
-            who = next((m.group(0) for m in re.finditer(R.ENTITIES["政要"] + "|" + R.ENTITIES["美系巨頭"], r.title)), "巨頭")
-            partner = partner or f"{who}|醜聞"
-            s += W["foreign_scandal"]; direction = "空"
-            why.append(f"國外巨頭/政要醜聞或調查 ({who}：{SCANDAL_RE.search(r.title)[0]}) +{W['foreign_scandal']}")
+        if news_like and not r.tw and ({"美系巨頭", "政要"} & set(r.ent_list)) and not ({"疑問句", "行情描述"} & set(r.modifiers)) \
+                and (CEO_RE.search(r.title) or SCANDAL_RE.search(r.title)):
+            who = next((m.group(0) for m in re.finditer(R.ENTITIES["政要"], r.title)), None) \
+                or next((m.group(0) for m in re.finditer(R.ENTITIES["美系巨頭"], r.title)), "巨頭")   # 同一件事的鍵統一用人名 (黃仁勳)，不要輝達/黃仁勳各一則
+            ceo = CEO_RE.search(r.title)
+            if ceo:                                    # CEO/董事長去留 (撤換、接班、臨時執行長) 是另一件事，不併進緋聞
+                partner = partner or f"{who}|CEO去留"
+                s += W["ceo_change"]; direction = "空"
+                why.append(f"國外巨頭高層去留 ({who}：{ceo[0]}) +{W['ceo_change']}")
+            else:
+                partner = partner or f"{who}|醜聞"
+                follow = _within(idx, ("X", who, "醜聞"), o - 3, o - 1) > 0
+                w = W["foreign_scandal_followup"] if follow else W["foreign_scandal"]
+                s += w; direction = "空"
+                why.append(f"國外巨頭/政要醜聞或調查 ({who}：{SCANDAL_RE.search(r.title)[0]}){'，前 3 天已有同一人醜聞 (後續)' if follow else ''} +{w}")
         # ---- 沒有台股主角的重大資安事件/國家級資安投資 (使用者 2026-11-09：日本砸 100 億日圓迎戰 AI 網攻；幣安被駭)：資安族群受惠，方向多
         if news_like and not r.tw and "資安" in r.ttheme_list and SEC_EVENT_RE.search(r.title) and SEC_SCALE_RE.search(r.title) \
                 and not ({"疑問句", "行情描述"} & set(r.modifiers)):
