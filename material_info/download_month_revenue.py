@@ -45,9 +45,10 @@ def fetch(mk: str, ym: str) -> tuple:
     mod = parsedate_to_datetime(mod).astimezone().strftime("%Y-%m-%d %H:%M:%S") if mod else ""
     try:
         tables = pd.read_html(io.StringIO(html))
-    except (ValueError, ImportError):
-        # 月初新月份的頁面還沒有表格 (或整頁不是正常 HTML) 時 lxml 解析不到，pandas 會退回 html5lib
-        # 而這台沒裝 → ImportError；2026-11-01~02 因此每 30 分鐘告警一次。沒有表格就是「尚無資料」。
+    except Exception:                                    # noqa: BLE001
+        # 頁面沒有表格或根本不是正常 HTML 時，pandas 丟的例外不只一種：ValueError (no tables)、
+        # ImportError (退回 html5lib 而沒裝，2026-11-01~02)、lxml 的 XMLSyntaxError (整頁空白，2026-11-22，
+        # 不是 ValueError 子類)。對這支程式它們都是同一個意思：尚無資料。
         tables = []
     tabs = [t for t in tables if t.shape[1] == 11 and t.shape[0] >= 1]
     if not tabs:
