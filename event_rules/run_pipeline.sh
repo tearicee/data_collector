@@ -19,7 +19,7 @@ cd "$DC_ROOT" || exit 1
     exec 9>/mnt/d/mops/news/state/.pipeline.lock
     flock -n 9 || { echo "$(date '+%F %T') [SKIP] 上一輪尚未結束"; exit 0; }
     echo "==================== $(date '+%F %T') 啟動 ===================="
-    "$DC_ROOT/common/run_with_alert.sh" freshness_pipeline -- bash -c "
+    "$DC_ROOT/common/run_with_alert.sh" --once-per-day freshness_pipeline -- bash -c "
         set -e
         '$PY' material_info/filter_material_info.py --recent 2 | head -5
         '$PY' material_info/extract_events.py --recent 2 | head -1
