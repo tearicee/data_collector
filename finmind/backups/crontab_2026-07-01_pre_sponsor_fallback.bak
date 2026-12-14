@@ -1,0 +1,63 @@
+# ===== Tick Alert 自動排程 (週一到週五) =====
+
+# 08:00 啟動報價收取
+0 8 * * 1-5 /home/tearicee/tick_alert/start_quote.sh >> /home/tearicee/tick_alert/logs/quote.log 2>&1
+
+# 14:35 歸檔資料
+35 14 * * 1-5 /home/tearicee/tick_alert/run_archiver.sh >> /home/tearicee/tick_alert/logs/archive.log 2>&1
+
+# 14:40 停止報價收取
+40 14 * * 1-5 /home/tearicee/tick_alert/stop_quote.sh >> /home/tearicee/tick_alert/logs/quote.log 2>&1
+
+# ===== ETF 持股爬蟲 (週一到週五 18:55 觸發，隨機延遲 0~10 分鐘) =====
+55 18 * * 1-5 /home/tearicee/data_collector/etf/run_crawler.sh
+
+# ===== Dashboard 自動排程 (跟隨報價排程) =====
+
+# 07:59 啟動 Dashboard (rs/wap/twap/presim, port 8050-8053)
+59 7 * * 1-5 /home/tearicee/tick_alert/start_dashboard.sh >> /home/tearicee/tick_alert/logs/dashboard.log 2>&1
+
+# 14:41 停止 Dashboard
+41 14 * * 1-5 /home/tearicee/tick_alert/stop_dashboard.sh >> /home/tearicee/tick_alert/logs/dashboard.log 2>&1
+
+# ===== 期交所每日下載 (期貨+選擇權) + 同步 Google Drive Taifex 資料夾 (每天 06:00) =====
+0 6 * * * /home/tearicee/data_collector/taifex/run_taifex_daily.sh
+
+# ===== FinMind TaiwanStockPriceTick 每日下載最新 tick + 同步 Google Drive (每天 20:00) =====
+# daily_update.sh 內含 token 檢查：SponsorPro 到期日 2026-06-30，到期降級後會自動停止下載 (不續打 API)
+0 20 * * * /home/tearicee/data_collector/finmind/daily_update.sh
+
+
+# ===== FinMind 台股技術面 15 集 每日更新 (每天 22:00；08:00-14:30 盤中自動暫停) =====
+# daily_technical.sh 內含 token 檢查；快照刷新 + 最近 40 天逐日/週/月 + 分K
+0 22 * * * /home/tearicee/data_collector/finmind/daily_technical.sh
+# ===== FinMind 台股基本面 12 集 每日更新 (每天 21:00；08:00-14:30 盤中自動暫停) =====
+30 0 * * * /home/tearicee/data_collector/finmind/start_fundamental_backfill.sh
+# ===== 除權預告表 每日 21:30 產出並推送 Discord (在基本面 21:00 下載之後) =====
+# ===== 每年 12/15 09:00 刷新隔年 TWSE 休市表 =====
+# ===== 除權預告表 (每日；先抓 MOPS 董事會決議配股 21:20，再產表推送 Discord 21:30) =====
+# ===== 每年 12/15 09:00 刷新隔年 TWSE 休市表 =====
+# ===== 除權預告表 每日流程 =====
+# 21:20 抓 MOPS 董事會決議配股(上市+上櫃 本年)
+# 21:25 定向更新 FinMind 股利政策表(只 MOPS 配股≥1 名單, 補今年實際除權日)
+# 21:30 產出預告表; 報表每天存檔, 但只在「明天是交易日」才推送 Discord
+# 每年 12/15 刷新隔年 TWSE 休市表
+# ===== 除權預告表 每日流程 =====
+# 21:18 MOPS 董事會決議配股(t05st09, 上市+上櫃 本年) — 配股母體
+18 21 * * * /home/tearicee/data_collector/.venv/bin/python /home/tearicee/ex_dividend/mops_board_dividend.py >> /home/tearicee/ex_dividend/cron.log 2>&1
+# 21:22 MOPS 除權息公告(t108sb27, 上市+上櫃 0000~9999 本年) — 官方實際除權交易日
+22 21 * * * /home/tearicee/data_collector/.venv/bin/python /home/tearicee/ex_dividend/mops_exdividend_result.py >> /home/tearicee/ex_dividend/cron.log 2>&1
+# 21:25 定向更新 FinMind 股利政策表(配股≥1 名單) — 去年除權日/備援
+# 21:30 產出預告表; 每天存檔, 只在「明天是交易日」才推送 Discord
+30 21 * * * /home/tearicee/data_collector/.venv/bin/python /home/tearicee/ex_dividend/ex_dividend_forecast.py --discord-if-trading-tomorrow >> /home/tearicee/ex_dividend/cron.log 2>&1
+32 21 * * * /home/tearicee/data_collector/.venv/bin/python /home/tearicee/ex_dividend/ex_cash_dividend_forecast.py --discord-if-trading-tomorrow >> /home/tearicee/ex_dividend/cron.log 2>&1
+# ===== 成分股異動 × 即將除息 交叉預告 (21:34, 只在有交集時推送) =====
+34 21 * * * /home/tearicee/data_collector/.venv/bin/python /home/tearicee/ex_dividend/etf_adj_exdividend_forecast.py --discord-if-trading-tomorrow >> /home/tearicee/ex_dividend/cron.log 2>&1
+# 每年 12/15 刷新隔年 TWSE 休市表
+0 9 15 12 * /home/tearicee/data_collector/.venv/bin/python /home/tearicee/ex_dividend/twse_holidays.py --year $(date -d "+1 year" +\%Y) >> /home/tearicee/ex_dividend/cron.log 2>&1
+0 3 * * * /home/tearicee/data_collector/finmind/daily_dividend_refresh.sh
+0 4 * * * /home/tearicee/data_collector/finmind/daily_chip.sh
+0 5 * * * /home/tearicee/data_collector/finmind/daily_convertible_bond.sh
+0 22 * * * /home/tearicee/data_collector/finmind/daily_trading_report.sh
+# 每晚 19:30 從台灣指數公司網站抓技術通知 + 重建追蹤ETF全史 + 備份 gdrive
+30 19 * * * /home/tearicee/data_collector/TIP/run_tip.sh
