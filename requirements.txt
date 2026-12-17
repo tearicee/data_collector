@@ -9,3 +9,5 @@ python-dotenv>=1.0    # 讀取 .env 內的 API token
 lxml>=5.0             # ETF / 網頁表格解析
 html5lib>=1.1         # pandas.read_html 的退路解析器 (MOPS 月營收月初無表格頁)
 finlab==1.5.7        # FinLab 重大訊息歷史 (material_info/import_finlab.py)；1.5.7 可用 token 登入
+jieba>=0.42          # 中文斷詞 (event_rules/theme_rebuild.py：未歸類強勢股的新聞關鍵字)
+scipy>=1.11          # 超幾何檢定 (event_rules/theme_rebuild.py：族群強勢成員集中度)
