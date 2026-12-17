@@ -35,6 +35,8 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from event_rules import rules as R  # noqa: E402
 from event_rules.freshness import ROUNDUP_RE  # noqa: E402
+from event_rules.theme_adjust import Decisions  # noqa: E402
+from event_rules import company_profile  # noqa: E402
 
 NEWS_TAGGED = "/mnt/d/mops/news/tagged/新聞標籤_*.parquet"
 PRICE_GLOB = "/mnt/d/finmind_data/TaiwanStockPrice/*/TaiwanStockPrice_*.parquet"
@@ -130,6 +132,8 @@ def detect(nw: pd.DataFrame, asof: pd.Timestamp, names: dict) -> pd.DataFrame:
         if base_rate > MAX_BASE_RATE or ratio < (COMMON_RATIO if base_rate >= COMMON_RATE else MIN_RATIO) or len({src[i] for i in ids}) < MIN_SOURCES:
             continue
         cands.append({"詞": w, "ids": ids, "n": n, "base_rate": base_rate, "ratio": ratio, "score": n * math.log(ratio)})
+    noise = Decisions().noise_terms()                # 檢視頁面判為「雜訊/事件」的詞不再列出
+    cands = [c for c in cands if c["詞"] not in noise]
     cands.sort(key=lambda x: -x["score"])
     topics = []                                      # 報導集合重疊的詞併成同一話題
     for c in cands:
@@ -183,6 +187,12 @@ def detect(nw: pd.DataFrame, asof: pd.Timestamp, names: dict) -> pd.DataFrame:
     out = pd.DataFrame(rows)
     if out.empty:
         return out
+    prof = company_profile.load()                    # 法說營運關鍵字有這個詞、但這波沒被報導到的公司 (文字相符、可能是下一批)
+    def unreported(term, alias, linked):
+        ws = {term.upper()} | {a.upper() for a in alias.split("、") if len(a) >= 3 or a.isascii()}
+        hit = [c for c, p in prof.items() if c not in linked and c in names and any(w in ws or (len(w) >= 3 and any(w in x for x in ws)) for w in (k.upper() for k in p["kw"]))]
+        return ",".join(hit[:10])
+    out["法說相符未報導"] = [unreported(t, a, set(s.split(","))) for t, a, s in zip(out["話題"], out["別名"], out["連結個股"])]
     out["未有題材的個股"] = [",".join(c for c in s.split(",") if c and not stock_fams[c]) for s in out["連結個股"]]
     out["個股既有題材"] = [json.dumps({c: sorted(stock_fams[c])[:4] for c in s.split(",") if c}, ensure_ascii=False) for s in out["連結個股"]]
     return out
@@ -212,6 +222,7 @@ def add_prices(out: pd.DataFrame, asof: pd.Timestamp, names: dict) -> pd.DataFra
         det.append("、".join(f"{names.get(c, c)}{cum[c]:+.1f}%" for c in cs))
     out["個股近3日平均漲幅"], out["個股最近一日平均漲幅"], out["最近一日漲停檔數"] = v3, v1, lim
     out["近5日在上榜族群的檔數"], out["個股明細"] = hot, det
+    out["法說相符未報導名稱"] = ["、".join(names.get(c, c) for c in s.split(",") if c) for s in out["法說相符未報導"]]
     out["股價資料日"] = str(p.index[-1])[:10]
     return out
 
@@ -264,6 +275,7 @@ function showTip(d, ev) {
   if (d.alias) tip.appendChild(row('同批用詞', d.alias));
   if (d.stocks) tip.appendChild(row('連結個股', d.stocks));
   if (d.nomap) tip.appendChild(row('尚無題材歸屬', d.nomap));
+  if (d.prof) tip.appendChild(row('法說提過、這波沒被報導', d.prof));
   if (d.head) tip.appendChild(row('標題', d.head));
   tip.style.display = 'block';
   const x = Math.min(ev.clientX + 14, innerWidth - tip.offsetWidth - 8), y = Math.min(ev.clientY + 14, innerHeight - tip.offsetHeight - 8);
@@ -317,7 +329,7 @@ def write_html(out: pd.DataFrame, asof: pd.Timestamp, path: Path) -> None:
         link = r.連結例 if str(r.連結例).startswith(("http://", "https://")) else ""
         data.append({"term": r.話題, "alias": r.別名, "neu": r.新詞, "cat": r.類別, "theme": r.對應題材, "n": int(r.近期篇數), "src": int(r.媒體家數),
                      "ratio": float(r.熱度倍數), "y": None if y != y else float(y), "lim": int(r.最近一日漲停檔數), "stocks": r.個股明細,
-                     "ns": len([c for c in r.連結個股.split(",") if c]), "nomap": r.未有題材的個股, "head": r.標題例.split(" | ")[-1][:80], "link": link})
+                     "ns": len([c for c in r.連結個股.split(",") if c]), "nomap": r.未有題材的個股, "prof": r.法說相符未報導名稱, "head": r.標題例.split(" | ")[-1][:80], "link": link})
     page = (HTML_TMPL.replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/"))
             .replace("__ASOF__", html.escape(f"{asof:%Y-%m-%d %H:%M}")).replace("__RECENT__", str(RECENT_DAYS)).replace("__BASE__", str(BASE_DAYS))
             .replace("__FLOOR__", str(BASE_FLOOR)).replace("__PLOTMIN__", str(PLOT_MIN_STOCKS)).replace("__PXDAY__", html.escape(str(out["股價資料日"].iloc[0]) if len(out) else "")))

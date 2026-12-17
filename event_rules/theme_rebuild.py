@@ -24,11 +24,13 @@
   題材成員_時序.parquet / .csv   題材 × 個股：首次/最近一次跟著族群走強的日期、次數、狀態 (活躍/休眠/未曾走強)
   候選成員.parquet / .csv        對照表沒收、但多次在某族群上榜日一起走強的個股 (附產業、共現新聞數) → 待確認
   未歸類強勢股.parquet           每日沒有任何題材歸屬的強勢股 (依產業分組，附 jieba 斷詞後的新聞關鍵字)
+  未歸類個股.parquet / .csv      沒有題材歸屬、近 60 個交易日強勢 ≥3 天的個股，一檔一列 (檢視頁面用)
   手工_主流日誌.parquet / 手工_族群成員.parquet   使用者手工紀錄整理後 (題材別名正規化、成員日期往前 1 個交易日)
 用法：python -m event_rules.theme_rebuild [--start 2023-05-01] [--manual-dir DIR] [--evaluate]
 """
 import argparse
 import glob
+import json
 import math
 import re
 import sys
@@ -105,6 +107,16 @@ def apply_adjustments(baskets: dict, adj, columns) -> tuple:
     if not adj:
         return baskets, {}
     out, dated = dict(baskets), {}
+    fam_rm = defaultdict(set)                       # 從母題材移除 (檢視頁面「大籃子瘦身」) → 該母題材底下每個子題材都拿掉這檔
+    for code, theme, act, lo, hi in adj.rows:
+        if act == "移除" and lo == pd.Timestamp.min and hi == pd.Timestamp.max and theme not in out:
+            fam_rm[theme].add(code)
+    for t in list(out):
+        rm = fam_rm.get(family(t))
+        if rm:
+            out[t] = [c for c in out[t] if c not in rm]
+            if len(out[t]) < 2:
+                out.pop(t)
     for t in adj.themes():
         base = out.get(t, [])
         if adj.changes_over_time(t):
@@ -326,6 +338,32 @@ def unmapped_strong(strong, lim, pct, ratio, baskets, names, industry, nw, start
     return pd.DataFrame(rows)
 
 
+def unmapped_stocks(daily, strong, lim, baskets, names, industry, nw, days, lookback: int = 60) -> pd.DataFrame:
+    """沒有任何題材歸屬的個股，近 lookback 個交易日強勢 ≥3 天者，一檔一列 (檢視頁面「未歸類」清單用)：
+    強勢/漲停天數、最近一次、強勢那些天有哪些族群上榜 (前 3 名的母題材與天數)、近期點名標題。"""
+    mapped = {c for m in baskets.values() for c in m}
+    win = days[-lookback:]
+    s, l = strong.loc[win], lim.loc[win]
+    cnt = s.sum()
+    codes = [c for c in cnt.index[cnt >= 3] if c not in mapped]
+    top = daily[daily["名次"] <= 3].groupby("日期")["母題材"].apply(list).to_dict()
+    titles = defaultdict(list)
+    recent = nw[nw["rday"] >= win[0]]
+    for t, cs in zip(recent["標題"], recent["個股代號"].fillna("")):
+        for c in cs.split(","):
+            if c in codes and (c in t or names.get(c, "\0") in t):
+                titles[c].append(t)
+    rows = []
+    for c in codes:
+        ds = list(s.index[s[c].values])
+        co = Counter(f for d in ds for f in top.get(d, []))
+        rows.append({"代號": c, "名稱": names.get(c, ""), "產業": industry.get(c, ""), "強勢天數": int(cnt[c]), "漲停天數": int(l[c].sum()),
+                     "最近強勢日": ds[-1], "同日上榜族群": json.dumps(dict(co.most_common(4)), ensure_ascii=False),
+                     "新聞數": len(titles[c]), "標題例": " | ".join(dict.fromkeys(titles[c][-3:]))[:240]})
+    out = pd.DataFrame(rows)
+    return out.sort_values(["強勢天數", "漲停天數"], ascending=False) if len(out) else out
+
+
 # ---------------------------------------------------------------- 手工紀錄
 def _split(s: str) -> list:
     return [x.strip() for x in re.split(r"[+、,/，\s]+", s or "") if x.strip() and x.strip() not in MANUAL_SKIP]
@@ -426,9 +464,10 @@ def main() -> int:
     timeline["名稱"] = timeline["代號"].map(names)
     cand = candidate_members(daily, strong.loc[strong.index >= pd.Timestamp(a.start)], baskets, names, industry, nw)
     unm = unmapped_strong(strong, lim, pct, ratio, baskets, names, industry, nw[nw["rday"] >= pd.Timestamp(a.start)], a.start)
+    ustk = unmapped_stocks(daily, strong, lim, baskets, names, industry, nw, days)
     mlog, mmem, bad = load_manual(Path(a.manual_dir), days, set(pct.columns))
     for name, df, csv_too in (("族群日誌_重建", daily, True), ("族群成員_重建", members, False), ("每日強弱_重建", flags, True),
-                              ("題材成員_時序", timeline, True), ("候選成員", cand, False), ("未歸類強勢股", unm, True),
+                              ("題材成員_時序", timeline, True), ("候選成員", cand, False), ("未歸類強勢股", unm, True), ("未歸類個股", ustk, True),
                               ("手工_主流日誌", mlog, False), ("手工_族群成員", mmem, False), ("手工_問題列", bad, True)):
         if len(df):
             df.to_parquet(out / f"{name}.parquet", index=False)
