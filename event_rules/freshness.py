@@ -97,6 +97,8 @@ WEIGHTS = {
     "transfer_market": 5.0, "transfer_other": 2.0, "transfer_hot": 1.5,   # 申報轉讓：一般交易 (在市場上賣，使用者一定要看到) / 鉅額、盤後定價 (參考) / 熱門股
                       # 檢調搜索/約談/起訴/內線交易/掏空 (方向空)；熱門股再加
                                              # 罷工、波及大眾的工安 (砸到捷運/鐵路/民宅)；一般廠內工安不算
+    "ma_listed": 5.0, "ma_listed_followup": 2.0,                    # 上市櫃公司互為併購對象 (中信金併安泰銀；使用者 2026-12-17：應為高分)，傳聞也算；隔天起的後續報導降權
+    "gov_action": 5.0, "gov_action_followup": 2.0,                  # 外國政府對個股的禁令/制裁/暫扣令及其解除 (巨大 CBP 暫扣令撤除；使用者 2026-12-17：重大政治事件)
     "tender_offer": 4.0, "tender_offer_update": 2.5,                # 公開收購 開始/條件 ；延長/進度/最後過戶
     "listing_day": 2.5,                                              # 增資/新股上市買賣日
     "attention_surge": 2.0, "attention_high": 1.0,                   # 異常關注度 (熱度用)：近 3 天新聞數 / 過去 60 天同長度平均
@@ -215,7 +217,105 @@ FX = {"TWD": 1, "USD": 32, "CNY": 4.4, "JPY": 0.21, "EUR": 35, "HKD": 4.1}
 # 彙整型文章 (盤前/盤後/週報/懶人包) 一篇帶十幾個主題，標籤與對象都不可靠 → 不評分也不計入歷史
 ROUNDUP_RE = (r"盤後|盤前|盤中|大事回顧|一周|一週|周報|週報|懶人包|要聞|焦點股|早報|晚報|速報|優分析|操盤|本周|本週|下周|下週|族群重點|量大強漲|開盤|收盤|飆股出爐|排行榜|前\d+大|\d+大飆股|熱度爆棚|台股收|台股.{0,6}\d{4,5}點|加權指數|大盤|櫃買指數|集中市場|晨訊|晨報|日報】|投顧|新名單|處置.{0,6}名單|抓去關|[2-9]\d*\s*檔|1\d+\s*檔|[二三四五六七八九十]檔"
               r"|漫圖|秒懂|一文(讀懂|看懂|搞懂)|整理包|圖解|市場觀測站|就市論勢|觀測站／|操作$|靈活操作|操作(策略|建議|心法)"
-              r"|財經大事|搶先看|[\d一二三四五六七八九十]+件.{0,4}(大事|事要知道)")
+              r"|財經大事|搶先看|[\d一二三四五六七八九十]+件.{0,4}(大事|事要知道)|瞭望台|等\s*\d+\s*則")
+
+
+# ---- 上市櫃公司互為併購對象 (使用者 2026-12-17：中信金併安泰銀被評低分)
+MA_NOISE_RE = re.compile(r"合併(營收|財報|財務|報表|營業|獲利|營運|稅後)|併[肩網列行同加]|併案(列|處|辦|審)|一併|併購(金鑫|業務)"
+                         r"|吞.{0,3}(定心丸|補丸|跌停|敗|苦果|下.{0,2}跌停)|變更交易|分盤")
+MA_WORD = r"併購|公開收購|收購|合併|整併|股份轉換|換股比例?|[公民]{2}併|併入|併|迎娶|娶進?|出嫁給?|嫁入?給?|吞下?|入主"
+_MA_GAP = r"[^！!？?。；;，,、]"                      # 公司名與併購用語之間不能隔著另一句
+_MA_JOIN = r"(?:、|/|／|與|和|及|跟|暨|[^！!？?。；;，,、]{0,8}(?:與|和|跟))"
+MA_ASSET_RE = re.compile(r"^.{0,8}(廠|土地|商辦|大樓|設備|不動產|園區|持股|部門|事業部|產線)")   # 買的是廠房/土地/部分持股，不是公司
+MA_FULL_RE = re.compile(r"(取得|買下|拿下|吃下).{0,14}(全數|全部|所有|100\s*[%％]|百分之百).{0,4}(股權|持股)")
+MA_DEAL_RE = re.compile(r"宣布|董事會.{0,4}(通過|決議)|拍板|成交|敲定|簽約|公開收購|重訊")   # 已成案的用語 (先前只有傳聞時，正式宣布仍算新事件)
+MA_RUMOR_RE = re.compile(r"傳|擬|有望|可望|恐|或將|評估|洽談|有影|談成了")
+MA_MOPS_RE = re.compile(r"股份轉換|合併|公開收購|收購|取得.{0,30}(全數|全部|100\s*[%％]|百分之百).{0,4}(股權|股份)")
+MA_QUICK_RE = re.compile(r"併|收購|娶|嫁|吞|股份轉換|入主|換股比|股權")
+MA_FOLLOW_DAYS = 120
+# ---- 外國政府對個股的禁令/制裁/暫扣令及其解除 (使用者 2026-12-17：巨大 CBP 暫扣令撤除是重大政治事件)
+GOV_STRONG = r"暫扣令|WRO|扣留令|實體清單|黑名單|制裁名單|強迫勞動"
+GOV_WEAK = r"禁令|制裁|禁售"
+GOV_VERB = r"遭|被|獲|擺脫|列入?|撤|解"
+GOV_SHIP = r"(恢復|重啟|獲准)(全面)?輸美|全面(恢復)?輸美|輸美.{0,4}(解封|解禁|障礙排除|受阻|喊停|遭禁)|禁止輸美"
+GOV_LIFT_RE = re.compile(r"撤除|撤銷|解除|解封|解禁|取消|移出|除名|擺脫|排除|恢復|重啟|獲准|豁免|令撤")
+GOV_QUICK_RE = re.compile(GOV_STRONG + "|" + GOV_WEAK + "|輸美")
+GOV_MOPS_RE = re.compile(f"({GOV_STRONG})|({GOV_WEAK}).{{0,6}}(撤除|撤銷|解除|生效)|(撤除|撤銷|解除|遭|被).{{0,20}}({GOV_WEAK})")
+GOV_FOLLOW_DAYS = 30
+_NEWS_LIKE_NOT = ("重訊", "月營收", "法說會", "申報轉讓")
+
+
+def _named_listed(title: str, tw_list, mk) -> list:
+    """標題點名的上市櫃個股 (名稱是另一檔名稱的一部分、且沒有單獨出現的不算：炎洲/炎洲流通)。"""
+    hit = [(c, mk.names.get(c, "\0")) for c in tw_list if c in mk.listed and (c in title or mk.names.get(c, "\0") in title)]
+    out = []
+    for c, n in hit:
+        longer = [n2 for c2, n2 in hit if c2 != c and n in n2 and n != n2]
+        if longer and title.count(n) <= sum(title.count(x) for x in longer):
+            continue
+        out.append(c)
+    return out
+
+
+def _ma_pair(title: str, tw_list, mk, source: str = "", self_code: str = ""):
+    """上市櫃公司互為併購對象 → (排序後的代號 tuple, 是否已成案)；不是則 None。
+    新聞：標題點名的兩檔上市櫃個股以併購用語相連 (A…併購…B、A與B…合併、併購…A、B)；買廠房/土地/部分持股、母子公司同名不算。
+    重訊：主旨有併購語意且出現另一家上市櫃公司的全名。"""
+    title = title or ""
+    if not MA_QUICK_RE.search(title):
+        return None
+    if source == "重訊":
+        if self_code not in mk.listed or not MA_MOPS_RE.search(MA_NOISE_RE.sub("　", title)) or mk.fullname_rx is None:
+            return None
+        other = [mk.fullname_code[m] for m in mk.fullname_rx.findall(title) if mk.fullname_code[m] != self_code]
+        return (tuple(sorted([self_code, other[0]])), True) if other else None
+    if source in _NEWS_LIKE_NOT:
+        return None
+    named = _named_listed(title, tw_list, mk)
+    if len(named) < 2:
+        return None
+    t = MA_NOISE_RE.sub("。", title)
+    for a in named:
+        for b in named:
+            na, nb = mk.names[a], mk.names[b]
+            if a == b or na in nb or nb in na:
+                continue
+            ea, eb = re.escape(na), re.escape(nb)
+            m = re.search(rf"{ea}{_MA_GAP}{{0,14}}?(?:{MA_WORD})[^！!？?。；;，,、\s　]{{0,8}}?{eb}", t)   # 用語到對象之間不能有空白 (「併建毅 補強光通訊」)
+            if m and MA_ASSET_RE.search(t[m.end():]):
+                m = None
+            m = m or re.search(rf"{ea}{_MA_JOIN}{eb}.{{0,10}}?(?:{MA_WORD})", t) \
+                or re.search(rf"(?:{MA_WORD}).{{0,4}}{ea}(?:、|與|和|及){eb}", t)
+            if not m and MA_FULL_RE.search(t):
+                m = re.search(rf"{ea}{_MA_GAP}{{0,14}}?(?:取得|買下|拿下|吃下){_MA_GAP}{{0,4}}?{eb}", t)
+            if m:
+                return tuple(sorted([a, b])), bool(MA_DEAL_RE.search(t)) and not MA_RUMOR_RE.search(t)
+    return None
+
+
+def _gov_action(title: str, tw_list, mk, source: str = "", self_code: str = ""):
+    """外國政府對個股的禁令/制裁/暫扣令 (或解除) → (代號, 是否為解除, 命中用語)；不是則 None。
+    新聞要求「公司名在前、用語在後」且距離近 (避免「陸廠遭制裁…台半受惠」「美禁令衝擊台積電」這類被提到而已)。"""
+    title = title or ""
+    if not GOV_QUICK_RE.search(title):
+        return None
+    if source == "重訊":
+        m = GOV_MOPS_RE.search(title)
+        return (self_code, bool(GOV_LIFT_RE.search(title)), m[0][:12]) if m and self_code[:4].isdigit() else None
+    if source in _NEWS_LIKE_NOT:
+        return None
+    for c in _named_listed(title, tw_list, mk):
+        n = re.escape(mk.names[c])
+        m = (re.search(rf"{n}.{{0,32}}?({GOV_STRONG})", title)
+             or re.search(rf"{n}[^\s　，,；;！!？?：:]{{0,16}}?({GOV_VERB})[^\s　，,；;！!？?：:]{{0,8}}?({GOV_WEAK})", title)
+             or re.search(rf"{n}[^\s　，,；;！!？?：:]{{0,16}}?({GOV_WEAK})[^\s　，,；;！!？?：:]{{0,3}}({GOV_VERB})", title)
+             or re.search(rf"(撤除|解除|撤銷|取消).{{0,2}}{n}.{{0,8}}({GOV_STRONG}|{GOV_WEAK})", title)
+             or re.search(rf"{n}.{{0,12}}?({GOV_SHIP})", title)
+             or re.search(rf"({GOV_SHIP}).{{0,6}}{n}", title))
+        if m:
+            kw = re.search(f"{GOV_STRONG}|{GOV_WEAK}|輸美", m[0])
+            return c, bool(GOV_LIFT_RE.search(title)), (kw[0] if kw else m[0][:8])
+    return None
 
 
 def _split(s) -> list:
@@ -349,6 +449,14 @@ class Market:
         ind = pd.read_parquet(f[-1]) if f else pd.DataFrame(columns=["stock_id", "category"])
         self.industry = dict(zip(ind["stock_id"].astype(str), ind["category"]))
         self.capital = dict(zip(ind["stock_id"].astype(str), pd.to_numeric(ind.get("capital"), errors="coerce"))) if len(ind) else {}
+        self.fullnames = {}                        # 上市櫃公司全名 (去掉「股份有限公司」)：重訊主旨裡找併購對象用
+        if len(ind) and "stock_name" in ind and "market" in ind:
+            for c, n, m in zip(ind["stock_id"].astype(str), ind["stock_name"].astype(str), ind["market"].astype(str)):
+                core = re.sub(r"股份有限公司|有限公司|\(股\)公司", "", n).strip()
+                if m.upper() in ("TWSE", "TPEX", "OTC") and len(core) >= 3:
+                    self.fullnames[c] = core
+        self.fullname_code = {n: c for c, n in self.fullnames.items()}
+        self.fullname_rx = re.compile("|".join(re.escape(n) for n in sorted(self.fullname_code, key=len, reverse=True))) if self.fullname_code else None
         try:
             si = pd.read_parquet("/mnt/d/finmind_data/TaiwanStockInfo/TaiwanStockInfo.parquet", columns=["stock_id", "stock_name"])
             self.names = {c: re.sub(r"[*]|-KY|-創$|創$", "", n) for c, n in zip(si["stock_id"], si["stock_name"])}
@@ -400,6 +508,16 @@ def _index(ev: pd.DataFrame, mk: Market):
         if src == "重訊" and RAISE_TAGS & set(tags):
             for s in stocks:
                 days[("M", s, "籌資")].add(o)      # 籌資重訊：媒體的增資報導要對得上它才算
+        if tw and MA_QUICK_RE.search(title or ""):
+            ma = _ma_pair(title, tw, mk, src, tw[0])
+            if ma:                                 # 上市櫃併購：這組公司哪幾天出現過 (後續報導降權用)；"MAD" = 已成案的用語/重訊
+                days[("MA", ma[0])].add(o)
+                if ma[1]:
+                    days[("MAD", ma[0])].add(o)
+        if tw and GOV_QUICK_RE.search(title or ""):
+            gv = _gov_action(title, tw, mk, src, tw[0])
+            if gv:
+                days[("G", gv[0], gv[1])].add(o)
         if 0 < len(tw) <= FOCUS_MAX_STOCKS and PARTNER_RE.search(title):
             for f in _foreign(title):              # 個股×國外大廠：兩者同在標題、且是合作語氣才算 (競爭/比較的報導不算)
                 for s in tw:
@@ -543,7 +661,9 @@ def score(ev: pd.DataFrame, start: str, mk: Market) -> pd.DataFrame:
     W = WEIGHTS
     out = []
     for r in ev[ev["time"] >= pd.Timestamp(start)].itertuples(index=False):
-        if not r.tag_list and not r.ttheme_list and r.source not in ("月營收", "法說會", "申報轉讓") \
+        ma = _ma_pair(r.title, r.tw_list, mk, r.source, r.tw_list[0]) if r.tw else None
+        gv = _gov_action(r.title, r.tw_list, mk, r.source, r.tw_list[0]) if r.tw else None
+        if not r.tag_list and not r.ttheme_list and r.source not in ("月營收", "法說會", "申報轉讓") and not ma and not gv \
                 and not (len(r.tw_list) >= 2 and SPILL_NEG_RE.search(r.title)):   # 「友達躺著也中槍」這類沒有事件標籤的受害報導也要評
             continue
         codes_all = [c for c in r.stock_list if c[:2].isdigit()]
@@ -591,6 +711,29 @@ def score(ev: pd.DataFrame, start: str, mk: Market) -> pd.DataFrame:
             if new:
                 partner = f"{new[0][0]}|國外合作"
                 s += W["foreign_partner"]; why.append(f"與國外大廠合作 ({new[0][1]}，新的合作對象) +{W['foreign_partner']}")
+        # ---- 上市櫃公司互為併購對象：傳聞也要 (不扣傳聞分)；同一組公司前一天以前已報過的算後續，
+        #      但「先前只有傳聞、這次是正式宣布/重訊」仍算新事件。同一組當天併成一則。
+        if ma:
+            pair, deal = ma
+            lo, hi = o - MA_FOLLOW_DAYS, o - 1
+            seen_any, seen_deal = _within(idx, ("MA", pair), lo, hi), _within(idx, ("MAD", pair), lo, hi)
+            pn = "、".join(mk.names.get(c, c) for c in pair)
+            partner = partner or f"{'+'.join(pair)}|併購"
+            if not seen_any or (deal and not seen_deal):
+                s += W["ma_listed"]; why.append(f"上市櫃公司互為併購對象 ({pn}) +{W['ma_listed']}")
+            elif "公開收購" in tagset:                 # 公開收購的後續公告已有 tender_offer 分，不再疊加 (台灣大收購精誠的對價匯入/延長公告)
+                why.append(f"(上市櫃併購後續：{pn}，{MA_FOLLOW_DAYS} 天內已報過)")
+            else:
+                s += W["ma_listed_followup"]; why.append(f"上市櫃併購後續報導 ({pn}，{MA_FOLLOW_DAYS} 天內已報過) +{W['ma_listed_followup']}")
+        # ---- 外國政府對個股的禁令/制裁/暫扣令及其解除：解除方向多、實施方向空；同方向 30 天內已報過的算後續
+        if gv:
+            gc, lift, kw = gv
+            partner = partner or f"{gc}|政府措施"
+            direction = direction or ("多" if lift else "空")
+            if not _within(idx, ("G", gc, lift), o - GOV_FOLLOW_DAYS, o - 1):
+                s += W["gov_action"]; why.append(f"外國政府對個股的禁令/制裁{'解除' if lift else ''} ({kw}) +{W['gov_action']}")
+            else:
+                s += W["gov_action_followup"]; why.append(f"政府禁令/制裁後續報導 ({kw}) +{W['gov_action_followup']}")
         if r.tw and "新藥/藥證" in tagset and DRUG_RE.search(r.title) and not DRUG_NOT_RE.search(r.title) \
                 and (r.source == "重訊" or named):
             partner = partner or f"{(named or r.tw_list)[0]}|新藥"
