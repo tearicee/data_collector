@@ -83,6 +83,48 @@ def test_adjustments_add_remove_dated_and_new_group():
     assert fams["2001"] == {"自建族群"} and "甲族群" in fams["1003"] and "甲族群" not in fams.get("1001", set())
 
 
+def test_review_decisions_write_adjust_and_undo():
+    from event_rules import theme_adjust as A, review_server as S
+    with tempfile.TemporaryDirectory() as tmp:
+        adj, dec = Path(tmp) / "族群調整.csv", Path(tmp) / "決策紀錄.csv"
+        saved = (A.append_adjust.__defaults__, A.remove_adjust.__defaults__, A.Decisions.__init__.__defaults__, A.ensure_template.__defaults__)
+        A.append_adjust.__defaults__, A.remove_adjust.__defaults__ = ("", adj), (adj,)
+        A.Decisions.__init__.__defaults__, A.ensure_template.__defaults__ = (dec,), (adj,)
+        try:
+            assert S.decide({"kind": "候選", "key": "機器人|2374", "decision": "加入"}) == {"ok": True, "written": 1}
+            assert S.decide({"kind": "候選", "key": "機器人|2374", "decision": "加入"})["written"] == 0          # 不重複寫
+            assert S.decide({"kind": "關鍵字", "key": "精品", "decision": "雜訊"})["ok"]
+            assert S.decide({"kind": "關鍵字", "key": "台鋼", "decision": "題材", "theme": "台鋼集團", "stocks": ["2332", "6142"]})["written"] == 2
+            assert not S.decide({"kind": "未歸類", "key": "4174", "decision": "歸類"})["ok"]                    # 沒選族群
+            assert not S.decide({"kind": "亂填", "key": "x", "decision": "加入"})["ok"]
+            assert S.decide({"kind": "未歸類", "key": "4174", "decision": "待觀察", "note": "20"})["ok"]
+            d = A.Decisions(dec)
+            assert d.noise_terms() == {"精品"} and d.latest()[("未歸類", "4174")]["備註"] == "20"
+            a = A.Adjustments(adj)
+            assert {(c, t, x) for c, t, x, _, _ in a.rows} == {("2374", "機器人", "加入"), ("2332", "台鋼集團", "加入"), ("6142", "台鋼集團", "加入")}
+            assert S.undo()["undone"].startswith("未歸類｜4174") and S.undo()["undone"].startswith("關鍵字｜台鋼")
+            assert {(c, t) for c, t, _, _, _ in A.Adjustments(adj).rows} == {("2374", "機器人")}                # 復原連調整檔一起還原
+            assert ("關鍵字", "台鋼") not in A.Decisions(dec).latest()
+        finally:
+            A.append_adjust.__defaults__, A.remove_adjust.__defaults__, A.Decisions.__init__.__defaults__, A.ensure_template.__defaults__ = saved
+
+
+def test_family_level_removal_applies_to_child_baskets():
+    from event_rules.theme_adjust import Adjustments
+    from event_rules import theme_rebuild as T, rules as R
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "a.csv"
+        p.write_text("代號,題材,動作,起日,迄日,備註\n1002,大族群,移除,,,\n", encoding="utf-8-sig")
+        adj = Adjustments(p)
+    old = dict(R.THEME_PARENT)
+    R.THEME_PARENT.update({"大族群-甲": "大族群", "大族群-乙": "大族群"})
+    try:
+        b, _ = T.apply_adjustments({"大族群-甲": ["1001", "1002", "1003"], "大族群-乙": ["1002", "1004", "1005"], "別的": ["1002", "1009"]}, adj, {"1001", "1002", "1003", "1004", "1005", "1009"})
+    finally:
+        R.THEME_PARENT.clear(); R.THEME_PARENT.update(old)
+    assert b["大族群-甲"] == ["1001", "1003"] and b["大族群-乙"] == ["1004", "1005"] and b["別的"] == ["1002", "1009"]
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

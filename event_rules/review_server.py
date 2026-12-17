@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+族群人工檢視頁面 (本機網頁，點選操作)：http://localhost:8765
+================================================================
+使用者 2026-12-18：手動調整盡量用選取的方式做，並要有進度條掌握進度。
+
+四個待辦清單，每點一次就即時存檔 (中途關掉、重開機都不會遺失)：
+  候選成員   themes/候選成員.parquet 的 A 級 → 加入 / 不是 / 略過
+  大籃子瘦身 成員 >40 檔的母題材裡，幾乎沒跟著族群走強過的成員 (走強 ≤1 天) → 保留 / 移除
+  未歸類個股 themes/未歸類個股.parquet (近 60 個交易日強勢 ≥3 天、沒有題材) → 選族群歸類 / 待觀察 / 略過
+             待觀察的個股之後強勢天數再多 3 天會重新出現
+  新關鍵字   themes/新關鍵字_歷史.parquet 近 7 天、連到 ≥2 檔的話題 → 建立或加入題材 (勾選個股) / 事件 / 雜訊
+             判為事件、雜訊的詞，之後的新關鍵字偵測不再列出
+
+寫入：themes/人工/決策紀錄.csv (每次點選一列)；「加入/移除/歸類/建立題材」同時寫 mapping/族群調整.csv
+      (族群日誌重建與跳空族群彙總會套用；新聞評分用的 題材概念股.csv 不動)。「復原上一步」會連調整檔一起還原。
+只綁 127.0.0.1，並檢查 Host 標頭，只有本機瀏覽器能用。
+用法：python -m event_rules.review_server [--port 8765]
+"""
+import argparse
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from event_rules import company_profile  # noqa: E402
+from event_rules import rules as R  # noqa: E402
+from event_rules.theme_adjust import Adjustments, Decisions, append_adjust, remove_adjust  # noqa: E402
+
+THEMES_DIR = Path("/mnt/d/mops/news/themes")
+BIG_FAMILY, SLIM_MAX_DAYS, KW_DAYS, REWATCH_DAYS = 40, 1, 7, 3
+KINDS = [("候選", "候選成員"), ("瘦身", "大籃子瘦身"), ("未歸類", "未歸類個股"), ("關鍵字", "新關鍵字")]
+
+
+def _read(name: str) -> pd.DataFrame:
+    p = THEMES_DIR / f"{name}.parquet"
+    return pd.read_parquet(p) if p.exists() else pd.DataFrame()
+
+
+def _names() -> dict:
+    try:
+        si = pd.read_parquet("/mnt/d/finmind_data/TaiwanStockInfo/TaiwanStockInfo.parquet", columns=["stock_id", "stock_name"])
+        return dict(zip(si["stock_id"], si["stock_name"]))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def build_state() -> dict:
+    dec, adj, prof, names = Decisions(), Adjustments(), company_profile.load(), _names()
+    latest = dec.latest()
+    fam = lambda t: R.THEME_PARENT.get(t) or t
+    families = sorted({fam(t) for t in R.THEME_STOCKS} | adj.themes())
+    adjusted = {(c, t) for c, t, a, _, _ in adj.rows} if adj else set()
+    adj_codes = {c for c, t, a, _, _ in adj.rows if a == "加入"} if adj else set()
+
+    def pinfo(code):
+        p = prof.get(code)
+        return {"pkw": "、".join(p["kw"][:12]), "pth": "、".join(f"{k}×{v}" for k, v in list(p["themes"].items())[:4]), "pdate": p["date"],
+                "plink": p["link"]} if p else {}
+
+    def done(kind, key):
+        r = latest.get((kind, key))
+        return {"decision": r["決定"], "theme": r["題材"]} if r else None
+
+    sections = {}
+    # ---- 候選成員 A 級
+    items = []
+    c = _read("候選成員")
+    if len(c):
+        for r in c[c["等級"] == "A"].itertuples(index=False):
+            key = f"{r.母題材}|{r.代號}"
+            items.append({"key": key, "code": r.代號, "name": r.名稱, "theme": r.母題材, "ind": r.產業,
+                          "meta": f"一起走強 {r.一起走強天數} 天（該股共強勢 {r.該股強勢天數} 天）｜共現新聞 {r.共現新聞數} 篇｜{'已有其他題材' if r.已有其他題材 else '目前沒有任何題材'}",
+                          "ex": r.新聞例, **pinfo(r.代號), "done": done("候選", key)})
+    sections["候選"] = items
+    # ---- 大籃子瘦身
+    items = []
+    t = _read("題材成員_時序")
+    if len(t):
+        t = t[t["對照表成員"]]
+        size = t.groupby("母題材")["代號"].nunique()
+        for f in size[size > BIG_FAMILY].sort_values(ascending=False).index:
+            g = t[(t["母題材"] == f) & (t["走強天數"] <= SLIM_MAX_DAYS)].sort_values("走強天數")
+            for r in g.itertuples(index=False):
+                key = f"{f}|{r.代號}"
+                if (r.代號, f) in adjusted and not latest.get(("瘦身", key)):
+                    continue
+                items.append({"key": key, "code": r.代號, "name": names.get(r.代號, r.名稱 or ""), "theme": f,
+                              "meta": f"{f} 共 {int(size[f])} 檔｜這檔跟著族群走強 {int(r.走強天數)} 天", **pinfo(r.代號), "done": done("瘦身", key)})
+    sections["瘦身"] = items
+    # ---- 未歸類個股
+    items = []
+    u = _read("未歸類個股")
+    base = {}                                        # 各母題材近 60 個交易日進前 3 名的比例 (PCB、矽光子幾乎天天上榜，要扣掉這個底)
+    dl = _read("族群日誌_重建")
+    if len(dl):
+        last = sorted(dl["日期"].unique())[-60:]
+        dd = dl[dl["日期"].isin(last) & (dl["名次"] <= 3)]
+        base = (dd.groupby("母題材")["日期"].nunique() / max(len(last), 1)).to_dict()
+    if len(u):
+        for r in u.itertuples(index=False):
+            d = done("未歸類", r.代號)
+            if r.代號 in adj_codes and not d:
+                continue
+            if d and d["decision"] == "待觀察":
+                try:
+                    was = int(latest[("未歸類", r.代號)]["備註"] or 0)
+                except ValueError:
+                    was = 0
+                if int(r.強勢天數) >= was + REWATCH_DAYS:
+                    d = None                          # 待觀察後又多強勢了幾天 → 重新出現
+            co = json.loads(r.同日上榜族群 or "{}")
+            lift = {k: (v / max(int(r.強勢天數), 1)) / max(base.get(k, 0.02), 0.02) for k, v in co.items()}
+            co = {k: v for k, v in co.items() if v >= 3 and lift[k] >= 1.5}            # 只留「比平常更常同時出現」的族群
+            p = prof.get(r.代號, {})
+            sug = list(dict.fromkeys([k for k in p.get("themes", {}) if k in families][:3] + [k for k in sorted(co, key=lambda k: -lift[k]) if k in families][:2]))
+            items.append({"key": r.代號, "code": r.代號, "name": r.名稱, "ind": r.產業, "days": int(r.強勢天數),
+                          "meta": f"近 60 個交易日強勢 {r.強勢天數} 天（漲停 {r.漲停天數} 天）｜最近 {str(r.最近強勢日)[:10]}｜新聞 {r.新聞數} 則",
+                          "co": "、".join(f"{k}×{v}天（平常的 {lift[k]:.1f} 倍）" for k, v in co.items()), "ex": r.標題例, "sug": sug, **pinfo(r.代號), "done": d})
+    sections["未歸類"] = items
+    # ---- 新關鍵字
+    items = []
+    k = _read("新關鍵字_歷史")
+    if len(k):
+        k = k[k["asof"] >= k["asof"].max() - pd.Timedelta(days=KW_DAYS)].sort_values("asof").drop_duplicates("話題", keep="last")
+        k = k[k["連結個股"].str.count(",") >= 1].sort_values(["asof", "近期篇數"], ascending=False)
+        for r in k.itertuples(index=False):
+            stocks = [{"code": c, "name": names.get(c, c)} for c in r.連結個股.split(",") if c]
+            extra = [{"code": c, "name": names.get(c, c)} for c in str(getattr(r, "法說相符未報導", "") or "").split(",") if c]
+            items.append({"key": r.話題, "theme": r.對應題材.split("|")[0] if r.對應題材 else r.話題,
+                          "meta": f"{str(r.asof)[:10]}｜{r.類別}{'：' + r.對應題材 if r.對應題材 else ''}｜{r.近期篇數} 篇、{r.熱度倍數} 倍｜個股近 3 日 {r.個股近3日平均漲幅}%",
+                          "alias": r.別名, "detail": r.個股明細, "ex": r.標題例, "stocks": stocks, "extra": extra, "done": done("關鍵字", r.話題)})
+    sections["關鍵字"] = items
+    prog = {kind: {"label": label, "done": sum(1 for it in sections[kind] if it["done"]), "total": len(sections[kind])} for kind, label in KINDS}
+    return {"sections": sections, "progress": prog, "families": families, "n_adjust": len(adj.rows) if adj else 0,
+            "updated": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")}
+
+
+def decide(body: dict) -> dict:
+    kind, key, decision = str(body.get("kind", "")), str(body.get("key", "")), str(body.get("decision", ""))
+    theme = str(body.get("theme", "")).strip()
+    allowed = {"候選": {"加入", "不是", "略過"}, "瘦身": {"保留", "移除"}, "未歸類": {"歸類", "待觀察", "略過"}, "關鍵字": {"題材", "事件", "雜訊"}}
+    if kind not in allowed or decision not in allowed[kind] or not key:
+        return {"ok": False, "error": "參數不對"}
+    rows, note = [], str(body.get("note", ""))[:60]
+    if kind in ("候選", "瘦身"):
+        theme, code = key.split("|", 1)
+        if decision == "加入":
+            rows.append([code, theme, "加入"])
+        elif decision == "移除":
+            rows.append([code, theme, "移除"])
+    elif kind == "未歸類" and decision == "歸類":
+        if not theme:
+            return {"ok": False, "error": "請先選族群"}
+        rows.append([key, theme, "加入"])
+    elif kind == "關鍵字" and decision == "題材":
+        codes = [str(c) for c in body.get("stocks", []) if str(c).isdigit()]
+        if not theme or not codes:
+            return {"ok": False, "error": "請填題材名稱並至少勾一檔"}
+        rows += [[c, theme, "加入"] for c in codes]
+    written = [r for r in rows if append_adjust(r[0], r[1], r[2], f"檢視頁面:{kind}")]
+    Decisions().add(kind, key, decision, theme, note, written)
+    return {"ok": True, "written": len(written)}
+
+
+def undo() -> dict:
+    dec = Decisions()
+    for r in reversed(dec.rows):
+        if r["決定"] == "復原":
+            continue
+        later = [x for x in dec.rows if x["類別"] == r["類別"] and x["鍵"] == r["鍵"]]
+        if later[-1]["決定"] == "復原":
+            continue
+        for code, theme, action in json.loads(r.get("調整列") or "[]"):
+            remove_adjust(code, theme, action)
+        dec.add(r["類別"], r["鍵"], "復原", r["題材"], f"復原 {r['決定']}")
+        return {"ok": True, "undone": f"{r['類別']}｜{r['鍵']}｜{r['決定']}"}
+    return {"ok": False, "error": "沒有可以復原的"}
+
+
+PAGE = r"""<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>族群人工檢視</title>
+<style>
+:root{color-scheme:light dark;--bg:#fff;--bg2:#f5f5f5;--fg:#191919;--mut:#666;--line:#e2e2e2;--acc:#257de0;--ok:#0a8a2a;--bad:#c9382b}
+@media (prefers-color-scheme:dark){:root{--bg:#191919;--bg2:#242424;--fg:#efefef;--mut:#9c9c9c;--line:#363636;--acc:#338ced;--ok:#2fb24b;--bad:#eb6263}}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 system-ui,"Noto Sans TC","Microsoft JhengHei",sans-serif}
+.wrap{max-width:1080px;margin:0 auto;padding:18px 20px 60px}h1{font-size:20px;margin:0}.sub{color:var(--mut);font-size:13px;margin:2px 0 14px}
+.bars{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-bottom:14px}
+.bar{border:1px solid var(--line);border-radius:10px;padding:10px 12px;cursor:pointer;background:var(--bg)}.bar.on{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc)}
+.bar b{display:flex;justify-content:space-between;font-size:14px}.bar span{color:var(--mut);font-weight:400;font-variant-numeric:tabular-nums}
+.track{height:8px;background:var(--bg2);border-radius:4px;margin-top:8px;overflow:hidden}.fill{height:100%;background:var(--acc);border-radius:4px;transition:width .25s}
+.all .fill{background:var(--ok)}.tools{display:flex;gap:14px;align-items:center;margin:0 0 12px;color:var(--mut);font-size:13px;flex-wrap:wrap}
+button{font:inherit;border:1px solid var(--line);background:var(--bg2);color:var(--fg);border-radius:7px;padding:5px 12px;cursor:pointer}button:hover{border-color:var(--acc)}
+button.p{background:var(--acc);border-color:var(--acc);color:#fff}button.n{color:var(--bad)}button.s{padding:3px 10px;font-size:13px}
+.card{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px}.card.done{opacity:.55}
+.card h3{margin:0 0 2px;font-size:15px}.card h3 small{color:var(--mut);font-weight:400;margin-left:8px}.meta,.ev{color:var(--mut);font-size:13px}.ev{margin-top:3px}
+.ev b{color:var(--fg);font-weight:500}.act{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:9px}
+input[type=text]{font:inherit;padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg);width:180px}
+label.ck{display:inline-flex;align-items:center;gap:4px;margin-right:10px;font-size:13px}.tag{display:inline-block;border-radius:5px;padding:1px 8px;background:var(--bg2);font-size:12px;margin-left:8px}
+.empty{color:var(--mut);padding:30px 0;text-align:center}#msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 16px;border-radius:8px;display:none;font-size:13px}
+</style></head><body><div class="wrap">
+<h1>族群人工檢視</h1><p class="sub" id="sub"></p>
+<div class="bars" id="bars"></div>
+<div class="tools"><label><input type="checkbox" id="showDone"> 顯示已處理的</label><button class="s" id="undo">復原上一步</button><span id="hint"></span></div>
+<div id="list"></div></div><div id="msg"></div><datalist id="fams"></datalist>
+<script>
+let S = null, cur = '候選';
+const $ = id => document.getElementById(id), E = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
+const HINT = {'候選': '系統發現這檔多次跟著該族群一起走強、新聞也一起出現。確定屬於就按「加入」。', '瘦身': '這些成員幾乎沒有跟著族群走強過，留著會稀釋族群訊號。不相關就「移除」。',
+  '未歸類': '沒有任何題材的強勢股。點建議的族群，或自己選／輸入新族群名稱；看不出來就「待觀察」，之後又走強會再出現。', '關鍵字': '是可延伸的題材就勾選個股並建立／加入題材；單一事件按「事件」；得獎、展覽、例行用語按「雜訊」（之後不再出現）。'};
+function toast(t) { const m = $('msg'); m.textContent = t; m.style.display = 'block'; clearTimeout(toast.t); toast.t = setTimeout(() => m.style.display = 'none', 2200); }
+async function api(path, body) { const r = await fetch(path, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {}); return r.json(); }
+async function load() { S = await api('/api/state'); render(); }
+async function act(kind, key, decision, extra) { const r = await api('/api/decide', Object.assign({kind, key, decision}, extra || {})); if (!r.ok) { toast(r.error || '失敗'); return; } toast(decision + (r.written ? '（已寫入調整檔 ' + r.written + ' 列）' : '')); await load(); }
+function bars() {
+  const b = $('bars'); b.replaceChildren(); let d = 0, t = 0;
+  for (const k of Object.keys(S.progress)) { const p = S.progress[k]; d += p.done; t += p.total;
+    const x = E('div', 'bar' + (k === cur ? ' on' : '')); const h = E('b'); h.append(p.label, E('span', '', p.done + ' / ' + p.total)); x.append(h);
+    const tr = E('div', 'track'), f = E('div', 'fill'); f.style.width = (p.total ? p.done / p.total * 100 : 0) + '%'; tr.append(f); x.append(tr);
+    x.onclick = () => { cur = k; render(); }; b.append(x); }
+  const a = E('div', 'bar all'); const h = E('b'); h.append('整體進度', E('span', '', d + ' / ' + t + '（' + (t ? Math.round(d / t * 100) : 100) + '%）')); a.append(h);
+  const tr = E('div', 'track'), f = E('div', 'fill'); f.style.width = (t ? d / t * 100 : 100) + '%'; tr.append(f); a.append(tr); a.style.cursor = 'default'; b.prepend(a);
+}
+function ev(card, label, text) { if (!text) return; const d = E('div', 'ev'); d.append(E('b', '', label + '　'), text); card.append(d); }
+function themeInput(val) { const i = E('input'); i.type = 'text'; i.setAttribute('list', 'fams'); i.value = val || ''; i.placeholder = '選族群或輸入新名稱'; return i; }
+function card(kind, it) {
+  const c = E('div', 'card' + (it.done ? ' done' : '')); const h = E('h3');
+  if (kind === '關鍵字') h.textContent = it.key; else { h.textContent = it.name + ' ' + it.code; if (kind !== '未歸類') h.append(E('small', '', (kind === '候選' ? '→ ' : '在 ') + it.theme)); if (it.ind) h.append(E('small', '', it.ind)); }
+  if (it.done) h.append(E('span', 'tag', '已處理：' + it.done.decision + (it.done.theme && kind !== '候選' && kind !== '瘦身' ? ' → ' + it.done.theme : '')));
+  c.append(h, E('div', 'meta', it.meta));
+  ev(c, '常一起走強的族群', it.co); ev(c, '同批用詞', it.alias); ev(c, '連結個股', it.detail);
+  ev(c, '法說提及題材', it.pth ? it.pth + '（' + it.pdate + '）' : ''); ev(c, '法說關鍵字', it.pkw); ev(c, '新聞', it.ex);
+  const a = E('div', 'act'); const B = (t, cls, fn) => { const b = E('button', cls, t); b.onclick = fn; a.append(b); return b; };
+  if (kind === '候選') { B('加入', 'p', () => act(kind, it.key, '加入')); B('不是', 'n', () => act(kind, it.key, '不是')); B('略過', '', () => act(kind, it.key, '略過')); }
+  else if (kind === '瘦身') { B('保留', '', () => act(kind, it.key, '保留')); B('移除', 'n', () => act(kind, it.key, '移除')); }
+  else if (kind === '未歸類') { for (const s of it.sug || []) B(s, 'p s', () => act(kind, it.key, '歸類', {theme: s}));
+    const i = themeInput(''); a.append(i); B('歸類', '', () => act(kind, it.key, '歸類', {theme: i.value}));
+    B('待觀察', '', () => act(kind, it.key, '待觀察', {note: String(it.days)})); B('略過', '', () => act(kind, it.key, '略過')); }
+  else { const box = E('div', 'ev'); const cks = [];
+    const add = (s, on, lab) => { const l = E('label', 'ck'); const k = E('input'); k.type = 'checkbox'; k.checked = on; k.value = s.code; cks.push(k); l.append(k, s.name + (lab || '')); box.append(l); };
+    for (const s of it.stocks) add(s, true); for (const s of it.extra || []) add(s, false, '（法說提過）'); c.append(box);
+    const i = themeInput(it.theme); a.append(i); B('建立／加入題材', 'p', () => act(kind, it.key, '題材', {theme: i.value, stocks: cks.filter(k => k.checked).map(k => k.value)}));
+    B('事件', '', () => act(kind, it.key, '事件')); B('雜訊', 'n', () => act(kind, it.key, '雜訊')); }
+  c.append(a); return c;
+}
+function render() {
+  $('sub').textContent = '更新 ' + S.updated + '　調整檔目前 ' + S.n_adjust + ' 列　每點一次即時存檔';
+  const dl = $('fams'); if (!dl.children.length) for (const f of S.families) { const o = E('option'); o.value = f; dl.append(o); }
+  bars(); $('hint').textContent = HINT[cur];
+  const L = $('list'); L.replaceChildren(); const show = $('showDone').checked;
+  const items = S.sections[cur].filter(it => show || !it.done);
+  if (!items.length) L.append(E('div', 'empty', S.sections[cur].length ? '這一項都處理完了 🎉' : '目前沒有待處理的項目'));
+  for (const it of items.slice(0, 60)) L.append(card(cur, it));
+  if (items.length > 60) L.append(E('div', 'empty', '還有 ' + (items.length - 60) + ' 筆，處理完上面的會自動補上'));
+}
+$('showDone').onchange = render; $('undo').onclick = async () => { const r = await api('/api/undo', {}); toast(r.ok ? '已復原：' + r.undone : r.error); await load(); };
+load();
+</script></body></html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _local(self) -> bool:                       # 只接受本機瀏覽器 (擋掉其他網站透過 DNS 重綁打進來)
+        host = (self.headers.get("Host") or "").split(":")[0]
+        return host in ("localhost", "127.0.0.1")
+
+    def _json(self, obj, code: int = 200) -> None:
+        self._send(code, json.dumps(obj, ensure_ascii=False, default=str).encode(), "application/json; charset=utf-8")
+
+    def do_GET(self):  # noqa: N802
+        if not self._local():
+            return self._send(403, b"forbidden", "text/plain")
+        if self.path in ("/", "/index.html"):
+            return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+        if self.path == "/api/state":
+            return self._json(build_state())
+        self._send(404, b"not found", "text/plain")
+
+    def do_POST(self):  # noqa: N802
+        if not self._local() or "application/json" not in (self.headers.get("Content-Type") or ""):
+            return self._send(403, b"forbidden", "text/plain")
+        try:
+            body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 100_000)) or b"{}")
+        except (ValueError, json.JSONDecodeError):
+            return self._json({"ok": False, "error": "格式錯誤"}, 400)
+        if self.path == "/api/decide":
+            return self._json(decide(body))
+        if self.path == "/api/undo":
+            return self._json(undo())
+        self._send(404, b"not found", "text/plain")
+
+    def log_message(self, fmt, *args):              # 只記寫入動作
+        if self.command == "POST":
+            sys.stderr.write(f"{pd.Timestamp.now():%F %T} {self.path} {args[1] if len(args) > 1 else ''}\n")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8765)
+    a = ap.parse_args()
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    print(f"族群人工檢視：http://localhost:{a.port}")
+    srv.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

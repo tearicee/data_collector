@@ -83,3 +83,73 @@ def ensure_template(path: Path = ADJUST_PATH) -> bool:
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         csv.writer(f).writerow(HEADER)
     return True
+
+
+# ---------------------------------------------------------------- 檢視頁面的決策紀錄 (event_rules/review_server.py)
+DECISION_PATH = Path("/mnt/d/mops/news/themes/人工/決策紀錄.csv")
+DECISION_HEADER = ["時間", "類別", "鍵", "決定", "題材", "備註", "調整列"]
+
+
+def append_adjust(code: str, theme: str, action: str, note: str = "", path: Path = ADJUST_PATH) -> bool:
+    """在調整檔加一列 (同代號、同題材、同動作且沒有起迄日的已存在就不重複加)。回傳是否真的寫入。"""
+    ensure_template(path)
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    if any((r.get("代號") or "").strip() == code and (r.get("題材") or "").strip() == theme and (r.get("動作") or "").strip() == action
+           and not (r.get("起日") or "").strip() and not (r.get("迄日") or "").strip() for r in rows):
+        return False
+    with open(path, "a", encoding="utf-8-sig", newline="") as f:
+        csv.writer(f).writerow([code, theme, action, "", "", note])
+    return True
+
+
+def remove_adjust(code: str, theme: str, action: str, path: Path = ADJUST_PATH) -> bool:
+    """復原用：拿掉調整檔裡最後一筆相符 (沒有起迄日) 的列。"""
+    if not path.exists():
+        return False
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.reader(f))
+    for i in range(len(rows) - 1, 0, -1):
+        r = rows[i] + [""] * (6 - len(rows[i]))
+        if r[0].strip() == code and r[1].strip() == theme and r[2].strip() == action and not r[3].strip() and not r[4].strip():
+            del rows[i]
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                csv.writer(f).writerows(rows)
+            return True
+    return False
+
+
+class Decisions:
+    """檢視頁面每點一次就寫一列；同一 (類別, 鍵) 以最後一列為準。"""
+
+    def __init__(self, path: Path = DECISION_PATH):
+        self.path = path
+        self.rows = []
+        if path.exists():
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                self.rows = list(csv.DictReader(f))
+
+    def latest(self, kind: str = "") -> dict:
+        out = {}
+        for r in self.rows:
+            if not kind or r["類別"] == kind:
+                out[(r["類別"], r["鍵"])] = r
+        return {k: v for k, v in out.items() if v["決定"] != "復原"}
+
+    def add(self, kind: str, key: str, decision: str, theme: str = "", note: str = "", adjust_rows=()) -> dict:
+        import json
+        row = {"時間": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"), "類別": kind, "鍵": key, "決定": decision, "題材": theme,
+               "備註": note, "調整列": json.dumps(list(adjust_rows), ensure_ascii=False)}
+        new = not self.path.exists()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=DECISION_HEADER)
+            if new:
+                w.writeheader()
+            w.writerow(row)
+        self.rows.append(row)
+        return row
+
+    def noise_terms(self) -> set:
+        """新關鍵字被判為「雜訊」或「事件」的詞 → 之後的偵測不再列出。"""
+        return {k[1] for k, r in self.latest("關鍵字").items() if r["決定"] in ("雜訊", "事件")}
