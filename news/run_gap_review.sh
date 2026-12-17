@@ -4,4 +4,4 @@
 DC_ROOT=/home/tearicee/data_collector
 PY=/home/tearicee/daily_script/.venv-intraday/bin/python
 mkdir -p /mnt/d/mops/news/logs
-cd "$DC_ROOT" && "$DC_ROOT/common/run_with_alert.sh" open_gap_review -- "$PY" news/open_gap_review.py >> /mnt/d/mops/news/logs/gap_review.log 2>&1
+cd "$DC_ROOT" && "$DC_ROOT/common/run_with_alert.sh" open_gap_review -- "$PY" news/open_gap_review.py --no-push >> /mnt/d/mops/news/logs/gap_review.log 2>&1

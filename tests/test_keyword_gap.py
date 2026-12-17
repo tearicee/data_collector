@@ -1,0 +1,91 @@
+# -*- coding: utf-8 -*-
+"""新關鍵字偵測與跳空族群彙總的回歸測試 (不讀 D 槽新聞/行情)。跑法：.venv/bin/python tests/test_keyword_gap.py"""
+import sys
+import tempfile
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from event_rules import keyword_emergence as K  # noqa: E402
+from news import gap_by_theme as G  # noqa: E402
+
+NAMES = {"6590": "普鴻", "8272": "全景軟體", "3529": "力旺", "2330": "台積電", "9921": "巨大"}
+
+
+def test_tokenizer_keeps_new_terms_drops_names_and_price_words():
+    tok = K.make_tokenizer(NAMES)
+    t = tok("《資服股》普鴻挾後量子密碼題材 漲停鎖死 股價創歷史新高")
+    assert "普鴻" not in t and not any(K.PRICE_RE.search(w) for w in t)
+    assert any("量子" in w for w in t)
+    t2 = tok("美國撤除巨大集團暫扣令 台灣廠自行車全面恢復輸美")
+    assert any("暫扣" in w for w in t2) and "巨大" not in t2 and "美國" not in t2
+    assert "PQC" in tok("全景軟體pqc業務看俏，需求有望延續至2035年")
+
+
+def _news(asof):
+    rows = []
+    for d in range(100, 6, -1):                       # 基準期：每天 5 則一般新聞 (其中 1 則帶台積電)
+        day = asof - pd.Timedelta(days=d)
+        rows += [{"發布時間": day + pd.Timedelta(hours=h), "來源": f"媒體{h % 4}", "標題": f"台積電法說釋出展望 第{d}天第{h}則" if h == 0 else f"一般財經消息 第{d}天第{h}則",
+                  "個股代號": "2330" if h == 0 else "", "連結": f"http://x/{d}/{h}"} for h in range(5)]
+    for i in range(12):                               # 近期：後量子密碼 12 則、4 家媒體，點名普鴻/全景軟體
+        s = ("6590", "普鴻") if i % 2 else ("8272", "全景軟體")
+        rows.append({"發布時間": asof - pd.Timedelta(hours=i * 3 + 1), "來源": f"媒體{i % 4}", "標題": f"{s[1]}搶攻後量子密碼遷移商機 金融業導入第{i}波",
+                     "個股代號": s[0], "連結": f"http://y/{i}"})
+    return pd.DataFrame(rows)
+
+
+def test_detect_finds_burst_term_and_links_specific_stocks():
+    asof = pd.Timestamp("2026-12-08 20:00")
+    out = K.detect(_news(asof), asof, NAMES)
+    assert len(out) >= 1
+    top = out.sort_values("近期篇數", ascending=False).iloc[0]
+    assert "量子" in top["話題"] + top["別名"] and top["近期篇數"] == 12 and top["媒體家數"] == 4 and top["熱度倍數"] >= 5
+    assert set(top["連結個股"].split(",")) == {"6590", "8272"}           # 台積電沒有跟這個詞一起出現
+    assert not out["話題"].str.contains("法說|展望").any()                  # 平常就有的詞不算浮現
+
+
+def test_gap_summary_groups_by_family_and_keeps_each_stock_once():
+    with tempfile.TemporaryDirectory() as tmp:
+        G.REVIEW_DIR = Path(tmp)
+        cols = "日期,代號,名稱,產業,相對跳空%,收盤漲跌%,類別,最高事件分,標題\n"
+        (Path(tmp) / "跳空檢討_2026-12-17.csv").write_text(cols + "2026-12-17,1001,甲一,電子,6.0,7.0,命中,8.5,甲一接獲大單\n2026-12-17,1002,甲二,電子,5.0,4.0,有新聞系統低分,2.0,甲二法說\n", encoding="utf-8-sig")
+        (Path(tmp) / "無新聞大漲跌_2026-12-17.csv").write_text("日期,代號,名稱,產業,相對跳空%,收盤漲跌%\n2026-12-17,1003,甲三,電子,4.0,3.0\n2026-12-17,2001,無主一,生技,7.0,6.0\n"
+                                                         "2026-12-17,2002,無主二,生技,5.0,2.0\n2026-12-17,3001,孤單,鋼鐵,-6.0,-7.0\n", encoding="utf-8-sig")
+        fams = {"1001": {"A題材", "B題材"}, "1002": {"A題材"}, "1003": {"A題材", "B題材"}}
+        log = pd.DataFrame({"日期": [pd.Timestamp("2026-12-16")], "名次": [2], "母題材": ["A題材"]})
+        out = G.summarize("2026-12-17", fams, log)
+    up = out[out["方向"] == "上"].set_index("族群")
+    assert up.at["A題材", "檔數"] == 3 and up.at["A題材", "命中"] == 1 and up.at["A題材", "無新聞"] == 1 and up.at["A題材", "前一日族群名次"] == 2
+    assert "B題材" not in up.index and up.at["未歸類：生技", "檔數"] == 2          # 每檔只歸一次；沒題材的依產業
+    assert out[out["方向"] == "下"].iloc[0]["族群"] == "單獨異動"
+    assert up.at["A題材", "代表新聞"].startswith("[8.5] 甲一接獲大單") and (out["我的評價"] == "").all()
+
+
+def test_adjustments_add_remove_dated_and_new_group():
+    from event_rules.theme_adjust import Adjustments
+    from event_rules import theme_rebuild as T
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "族群調整.csv"
+        p.write_text("代號,題材,動作,起日,迄日,備註\n1003,甲族群,加入,,,漏掉的\n1001,甲族群,移除,2026-12-17,2026-12-17,當天無關\n"
+                     "2001,自建族群,加入,,,\n2002,自建族群,加入,,,\n9999,甲族群,刪掉,,,動作寫錯\n", encoding="utf-8-sig")
+        adj = Adjustments(p)
+    assert len(adj.rows) == 4 and len(adj.bad) == 1
+    base = ["1001", "1002"]
+    assert adj.members("甲族群", base, "2026-12-16") == ["1001", "1002", "1003"]
+    assert adj.members("甲族群", base, "2026-12-17") == ["1002", "1003"]             # 只移除那一天
+    assert adj.members("自建族群", [], "2026-12-17") == ["2001", "2002"] and adj.members("沒調整的", base, "2026-12-17") == base
+    cols = {"1001", "1002", "1003", "2001", "2002"}
+    baskets, dated = T.apply_adjustments({"甲族群": base}, adj, cols)
+    assert baskets["自建族群"] == ["2001", "2002"] and "甲族群" in dated and dated["甲族群"](pd.Timestamp("2026-12-17")) == ["1002", "1003"]
+    fams = G.family_map("2026-12-17", adj)
+    assert fams["2001"] == {"自建族群"} and "甲族群" in fams["1003"] and "甲族群" not in fams.get("1001", set())
+
+
+if __name__ == "__main__":
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for fn in fns:
+        fn()
+        print("ok", fn.__name__)
+    print(f"{len(fns)} passed")
