@@ -55,7 +55,7 @@ def load_keys() -> tuple:
     return key, sec
 
 
-def take_snapshot(day: str) -> pd.DataFrame:
+def take_snapshot(day: str, name: str = "開盤快照") -> pd.DataFrame:
     import shioaji as sj
     key, sec = load_keys()
     api = sj.Shioaji(simulation=True)
@@ -81,7 +81,7 @@ def take_snapshot(day: str) -> pd.DataFrame:
     df["reference"] = (df["close"] - df["change_price"]).round(2)
     df["snapshot_day"] = day
     SNAP_DIR.mkdir(parents=True, exist_ok=True)
-    df.to_parquet(SNAP_DIR / f"開盤快照_{day}.parquet", compression="zstd", index=False)
+    df.to_parquet(SNAP_DIR / f"{name}_{day}.parquet", compression="zstd", index=False)
     return df
 
 
@@ -185,9 +185,36 @@ def fill_close() -> int:
     return 0
 
 
+def close_snapshot() -> int:
+    """收盤後 (約 14:00) 再抓一次快照，把當日收盤漲跌幅填進今天的兩個 CSV。
+    使用者 2026-12-18：跳空檢討改成盤後看；FinMind 日線要傍晚才有，所以盤後這一輪用永豐快照的收盤價。"""
+    day = datetime.now().strftime("%Y-%m-%d")
+    paths = [p for p in (REVIEW_DIR / f"跳空檢討_{day}.csv", REVIEW_DIR / f"無新聞大漲跌_{day}.csv") if p.exists()]
+    if not paths:
+        print(f"{day} 沒有跳空檢討檔 (非交易日或 09:15 那輪沒跑)，略過")
+        return 0
+    df = take_snapshot(day, "收盤快照")
+    df = df[(df["reference"] > 0) & (df["ts"].astype(str).str[:10] == day)]
+    m = dict(zip(df["code"].astype(str), ((df["close"] / df["reference"] - 1) * 100).round(2)))
+    for path in paths:
+        d = pd.read_csv(path, dtype=str, keep_default_na=False)
+        if d.empty:
+            continue
+        v = d["代號"].map(m)
+        if "收盤漲跌%" in d:
+            d["收盤漲跌%"] = v
+        else:
+            d.insert(d.columns.get_loc("相對跳空%") + 1, "收盤漲跌%", v)
+        d.to_csv(path, index=False, encoding="utf-8-sig")
+        print(f"{path.name} 已用收盤快照回填收盤漲跌 ({int(v.notna().sum())}/{len(d)} 檔)")
+    return 0
+
+
 def main() -> int:
     if "--fill-close" in sys.argv:
         return fill_close()
+    if "--close-snapshot" in sys.argv:
+        return close_snapshot()
     day = datetime.now().strftime("%Y-%m-%d")
     path = SNAP_DIR / f"開盤快照_{day}.parquet"
     df = pd.read_parquet(path) if path.exists() and "--reuse" in sys.argv else take_snapshot(day)

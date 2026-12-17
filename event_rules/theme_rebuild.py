@@ -42,6 +42,7 @@ from scipy.stats import hypergeom
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from event_rules import rules as R  # noqa: E402
 from event_rules.freshness import ROUNDUP_RE  # noqa: E402
+from event_rules.theme_adjust import Adjustments  # noqa: E402
 
 PRICE_GLOB = "/mnt/d/finmind_data/TaiwanStockPrice/*/TaiwanStockPrice_*.parquet"
 STOCK_INFO = "/mnt/d/finmind_data/TaiwanStockInfo/TaiwanStockInfo.parquet"
@@ -98,6 +99,28 @@ def load_baskets(columns) -> dict:
     return out
 
 
+def apply_adjustments(baskets: dict, adj, columns) -> tuple:
+    """人工調整 (mapping/族群調整.csv)：沒有起迄日的直接改成員；有起迄日的回傳「逐日成員」函式給重建用。
+    調整檔裡的新題材名 = 自建族群。回傳 (baskets, dated)；dated: 題材 → (全期間可能的成員, day → 當日成員)。"""
+    if not adj:
+        return baskets, {}
+    out, dated = dict(baskets), {}
+    for t in adj.themes():
+        base = out.get(t, [])
+        if adj.changes_over_time(t):
+            every = [c for c in dict.fromkeys(base + [c for c, a, _, _ in adj.by_theme[t] if a == "加入"]) if c in columns]
+            if len(every) >= 2:
+                out[t] = every
+                dated[t] = (lambda day, t=t, base=base: [c for c in adj.members(t, base, day) if c in columns])
+        else:
+            m = [c for c in adj.members(t, base, pd.Timestamp.now()) if c in columns]
+            if len(m) >= 2:
+                out[t] = m
+            else:
+                out.pop(t, None)
+    return out, dated
+
+
 def family(t: str) -> str:
     return R.THEME_PARENT.get(t) or t
 
@@ -132,7 +155,7 @@ def theme_news_counts(nw: pd.DataFrame, fams: set, days: list) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------- 每日族群
-def rebuild(pct, amt, baskets, start: str):
+def rebuild(pct, amt, baskets, start: str, dated: dict | None = None):
     amt = amt.reindex(index=pct.index, columns=pct.columns)        # 兩張表的個股欄位可能不同 (整段期間沒有成交金額的股票)
     ratio = amt / amt.rolling(AMT_WINDOW, min_periods=10).mean().shift(1)
     pct = pct.astype(float)
@@ -153,6 +176,10 @@ def rebuild(pct, amt, baskets, start: str):
         n_all, sr = int(p.notna().sum()), share_ratio.loc[d]
         fam_best, fam_members, neg = {}, defaultdict(set), 0
         for t, m in baskets.items():
+            if dated and t in dated:                 # 有起迄日的人工調整：當日成員 (金額占比仍用全期間成員算，差異很小)
+                m = dated[t](d)
+                if len(m) < 2:
+                    continue
             v = p[m].dropna()
             if v.empty:
                 continue
@@ -381,9 +408,12 @@ def main() -> int:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     pct, amt, names, industry = load_panel(a.start)
-    baskets = load_baskets(set(pct.columns))
+    adj = Adjustments()
+    baskets, dated = apply_adjustments(load_baskets(set(pct.columns)), adj, set(pct.columns))
+    if adj:
+        print(f"人工調整 {len(adj.rows)} 列 (題材 {len(adj.themes())} 個)" + (f"；格式有誤略過 {adj.bad}" if adj.bad else ""))
     days = list(pct.index)
-    daily, members, flags, strong, lim, ratio = rebuild(pct, amt, baskets, a.start)
+    daily, members, flags, strong, lim, ratio = rebuild(pct, amt, baskets, a.start, dated)
     nw = load_news(days, a.start)
     cnt = theme_news_counts(nw, set(daily["母題材"]), days)
     base = cnt.rolling(NEWS_BASE_DAYS, min_periods=20).mean().shift(1)

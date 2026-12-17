@@ -63,6 +63,26 @@ def test_gap_summary_groups_by_family_and_keeps_each_stock_once():
     assert up.at["A題材", "代表新聞"].startswith("[8.5] 甲一接獲大單") and (out["我的評價"] == "").all()
 
 
+def test_adjustments_add_remove_dated_and_new_group():
+    from event_rules.theme_adjust import Adjustments
+    from event_rules import theme_rebuild as T
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "族群調整.csv"
+        p.write_text("代號,題材,動作,起日,迄日,備註\n1003,甲族群,加入,,,漏掉的\n1001,甲族群,移除,2026-12-17,2026-12-17,當天無關\n"
+                     "2001,自建族群,加入,,,\n2002,自建族群,加入,,,\n9999,甲族群,刪掉,,,動作寫錯\n", encoding="utf-8-sig")
+        adj = Adjustments(p)
+    assert len(adj.rows) == 4 and len(adj.bad) == 1
+    base = ["1001", "1002"]
+    assert adj.members("甲族群", base, "2026-12-16") == ["1001", "1002", "1003"]
+    assert adj.members("甲族群", base, "2026-12-17") == ["1002", "1003"]             # 只移除那一天
+    assert adj.members("自建族群", [], "2026-12-17") == ["2001", "2002"] and adj.members("沒調整的", base, "2026-12-17") == base
+    cols = {"1001", "1002", "1003", "2001", "2002"}
+    baskets, dated = T.apply_adjustments({"甲族群": base}, adj, cols)
+    assert baskets["自建族群"] == ["2001", "2002"] and "甲族群" in dated and dated["甲族群"](pd.Timestamp("2026-12-17")) == ["1002", "1003"]
+    fams = G.family_map("2026-12-17", adj)
+    assert fams["2001"] == {"自建族群"} and "甲族群" in fams["1003"] and "甲族群" not in fams.get("1001", set())
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:
