@@ -11,3 +11,4 @@ html5lib>=1.1         # pandas.read_html 的退路解析器 (MOPS 月營收月�
 finlab==1.5.7        # FinLab 重大訊息歷史 (material_info/import_finlab.py)；1.5.7 可用 token 登入
 jieba>=0.42          # 中文斷詞 (event_rules/theme_rebuild.py：未歸類強勢股的新聞關鍵字)
 scipy>=1.11          # 超幾何檢定 (event_rules/theme_rebuild.py：族群強勢成員集中度)
+opencc-python-reimplemented>=0.1.7  # 簡體→繁體 (news/sources_foreign.py：國外媒體簡體中文 feed)
