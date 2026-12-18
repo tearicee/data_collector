@@ -35,7 +35,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from event_rules import rules as R  # noqa: E402
 from event_rules.freshness import ROUNDUP_RE  # noqa: E402
-from event_rules.theme_adjust import Decisions  # noqa: E402
+from event_rules.theme_adjust import Decisions, load_keywords  # noqa: E402
 from event_rules import company_profile  # noqa: E402
 
 NEWS_TAGGED = "/mnt/d/mops/news/tagged/新聞標籤_*.parquet"
@@ -76,11 +76,13 @@ def make_tokenizer(names: dict):
     for w in name_set | theme_words:
         if 2 <= len(w) <= 8:
             jieba.add_word(w, freq=50000)
+    for w in load_keywords():                        # 使用者在檢視頁面確認/修正過的詞：整個詞當一個單位切 (數據採集中心)
+        jieba.add_word(w, freq=2000000)
 
     def ok(w: str) -> bool:
         if len(w) < 2 or w in STOP or w in name_set or NUM_RE.fullmatch(w) or PRICE_RE.search(w):
             return False
-        return bool(re.fullmatch(r"[\u4e00-\u9fff]{2,8}|[A-Za-z][A-Za-z0-9\-\.]{1,14}", w))
+        return bool(re.fullmatch(r"[\u4e00-\u9fff]{2,10}|[A-Za-z][A-Za-z0-9\-\.]{1,14}", w))
 
     def tok(title: str) -> set:
         t = COLUMN_RE.sub(" ", title or "")
@@ -146,6 +148,10 @@ def detect(nw: pd.DataFrame, asof: pd.Timestamp, names: dict) -> pd.DataFrame:
         else:
             topics.append({**c, "alias": [], "alias_stat": {}})
     theme_rx = [(k, re.compile(v)) for k, v in R.THEMES.items()]
+    by_theme = defaultdict(list)                     # 補充關鍵字併進題材判斷 (使用者確認「數據採集中心」屬於機器人)
+    for w, t in load_keywords().items():
+        by_theme[t].append(re.escape(w))
+    theme_rx += [(t, re.compile("|".join(ws), re.I)) for t, ws in by_theme.items()]
     fam = lambda t: R.THEME_PARENT.get(t) or t
     stock_fams = defaultdict(set)
     for t, lst in R.THEME_STOCKS.items():

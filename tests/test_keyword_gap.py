@@ -13,6 +13,27 @@ from news import gap_by_theme as G  # noqa: E402
 NAMES = {"6590": "普鴻", "8272": "全景軟體", "3529": "力旺", "2330": "台積電", "9921": "巨大"}
 
 
+import contextlib
+
+
+@contextlib.contextmanager
+def _tmp_manual_files():
+    """把 族群調整 / 決策紀錄 / 補充關鍵字 三個檔的預設路徑導到暫存目錄 (測試不可碰 D 槽的正式檔)。"""
+    from event_rules import theme_adjust as A
+    with tempfile.TemporaryDirectory() as tmp:
+        adj, dec, kwp = Path(tmp) / "族群調整.csv", Path(tmp) / "決策紀錄.csv", Path(tmp) / "題材關鍵字_補充.csv"
+        new = {A.append_adjust: ("", adj), A.remove_adjust: (adj,), A.Decisions.__init__: (dec,), A.ensure_template: (adj,), A.Adjustments.__init__: (adj,),
+               A.load_keywords: (kwp,), A.keyword_origins: (kwp,), A.append_keyword: ("", kwp), A.remove_keyword: (kwp,)}
+        saved = {f: f.__defaults__ for f in new}
+        for f, d in new.items():
+            f.__defaults__ = d
+        try:
+            yield adj, dec, kwp
+        finally:
+            for f, d in saved.items():
+                f.__defaults__ = d
+
+
 def test_tokenizer_keeps_new_terms_drops_names_and_price_words():
     tok = K.make_tokenizer(NAMES)
     t = tok("《資服股》普鴻挾後量子密碼題材 漲停鎖死 股價創歷史新高")
@@ -85,28 +106,21 @@ def test_adjustments_add_remove_dated_and_new_group():
 
 def test_review_decisions_write_adjust_and_undo():
     from event_rules import theme_adjust as A, review_server as S
-    with tempfile.TemporaryDirectory() as tmp:
-        adj, dec = Path(tmp) / "族群調整.csv", Path(tmp) / "決策紀錄.csv"
-        saved = (A.append_adjust.__defaults__, A.remove_adjust.__defaults__, A.Decisions.__init__.__defaults__, A.ensure_template.__defaults__)
-        A.append_adjust.__defaults__, A.remove_adjust.__defaults__ = ("", adj), (adj,)
-        A.Decisions.__init__.__defaults__, A.ensure_template.__defaults__ = (dec,), (adj,)
-        try:
-            assert S.decide({"kind": "候選", "key": "機器人|2374", "decision": "加入"}) == {"ok": True, "written": 1}
-            assert S.decide({"kind": "候選", "key": "機器人|2374", "decision": "加入"})["written"] == 0          # 不重複寫
-            assert S.decide({"kind": "關鍵字", "key": "精品", "decision": "雜訊"})["ok"]
-            assert S.decide({"kind": "關鍵字", "key": "台鋼", "decision": "題材", "theme": "台鋼集團", "stocks": ["2332", "6142"]})["written"] == 2
-            assert not S.decide({"kind": "未歸類", "key": "4174", "decision": "歸類"})["ok"]                    # 沒選族群
-            assert not S.decide({"kind": "亂填", "key": "x", "decision": "加入"})["ok"]
-            assert S.decide({"kind": "未歸類", "key": "4174", "decision": "待觀察", "note": "20"})["ok"]
-            d = A.Decisions(dec)
-            assert d.noise_terms() == {"精品"} and d.latest()[("未歸類", "4174")]["備註"] == "20"
-            a = A.Adjustments(adj)
-            assert {(c, t, x) for c, t, x, _, _ in a.rows} == {("2374", "機器人", "加入"), ("2332", "台鋼集團", "加入"), ("6142", "台鋼集團", "加入")}
-            assert S.undo()["undone"].startswith("未歸類｜4174") and S.undo()["undone"].startswith("關鍵字｜台鋼")
-            assert {(c, t) for c, t, _, _, _ in A.Adjustments(adj).rows} == {("2374", "機器人")}                # 復原連調整檔一起還原
-            assert ("關鍵字", "台鋼") not in A.Decisions(dec).latest()
-        finally:
-            A.append_adjust.__defaults__, A.remove_adjust.__defaults__, A.Decisions.__init__.__defaults__, A.ensure_template.__defaults__ = saved
+    with _tmp_manual_files() as (adj, dec, kwp):
+        assert S.decide({"kind": "候選", "key": "機器人|2374", "decision": "加入"}) == {"ok": True, "written": 1}
+        assert S.decide({"kind": "候選", "key": "機器人|2374", "decision": "加入"})["written"] == 0          # 不重複寫
+        assert S.decide({"kind": "關鍵字", "key": "精品", "decision": "雜訊"})["ok"]
+        assert S.decide({"kind": "關鍵字", "key": "台鋼", "decision": "題材", "theme": "台鋼集團", "stocks": ["2332", "6142"]})["written"] == 3   # 2 檔 + 補充關鍵字
+        assert not S.decide({"kind": "未歸類", "key": "4174", "decision": "歸類"})["ok"]                    # 沒選族群
+        assert not S.decide({"kind": "亂填", "key": "x", "decision": "加入"})["ok"]
+        assert S.decide({"kind": "未歸類", "key": "4174", "decision": "待觀察", "note": "20"})["ok"]
+        d = A.Decisions()
+        assert d.noise_terms() == {"精品"} and d.latest()[("未歸類", "4174")]["備註"] == "20"
+        assert {(c, t, x) for c, t, x, _, _ in A.Adjustments().rows} == {("2374", "機器人", "加入"), ("2332", "台鋼集團", "加入"), ("6142", "台鋼集團", "加入")}
+        assert A.load_keywords() == {"台鋼": "台鋼集團"}
+        assert S.undo()["undone"].startswith("未歸類｜4174") and S.undo()["undone"].startswith("關鍵字｜台鋼")
+        assert {(c, t) for c, t, _, _, _ in A.Adjustments().rows} == {("2374", "機器人")} and A.load_keywords() == {}   # 復原連調整檔、補充關鍵字一起還原
+        assert ("關鍵字", "台鋼") not in A.Decisions().latest()
 
 
 def test_family_level_removal_applies_to_child_baskets():
@@ -131,6 +145,18 @@ def test_business_items_from_mops_main_business():
     assert business_items("1.CC01080電子零組件製造業 2.F401010國際貿易業 3.I301010資訊軟體服務業") == ["電子零組件", "資訊軟體"]
     assert business_items("新藥研發") == ["新藥"] and business_items("") == []
     assert "前各項" not in "".join(business_items("光電繼電器、光耦合器等電子零組件製造買賣。前各項有關進出口貿易業務。"))
+
+
+def test_keyword_term_can_be_corrected_and_is_learned():
+    from event_rules import theme_adjust as A, review_server as S
+    with _tmp_manual_files():
+        r = S.decide({"kind": "關鍵字", "key": "數據採", "decision": "題材", "theme": "機器人", "term": "數據採集中心", "stocks": ["6215", "6438", "2049"]})
+        assert r == {"ok": True, "written": 4}                                       # 3 檔個股 (含手動加的 2049) + 1 個補充關鍵字
+        assert A.load_keywords() == {"數據採集中心": "機器人"} and A.keyword_origins() == {"數據採集中心", "數據採"}
+        assert A.Decisions().latest()[("關鍵字", "數據採")]["備註"] == "詞=數據採集中心"
+        tok = K.make_tokenizer(NAMES)                                                 # 修正後的詞之後會被當成一個完整的詞
+        assert "數據採集中心" in tok("和椿打造機器人數據採集中心 明年量產")
+        assert S.undo()["ok"] and A.load_keywords() == {} and not A.Adjustments().rows
 
 
 if __name__ == "__main__":

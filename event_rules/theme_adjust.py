@@ -153,3 +153,53 @@ class Decisions:
     def noise_terms(self) -> set:
         """新關鍵字被判為「雜訊」或「事件」的詞 → 之後的偵測不再列出。"""
         return {k[1] for k, r in self.latest("關鍵字").items() if r["決定"] in ("雜訊", "事件")}
+
+
+# ---------------------------------------------------------------- 補充關鍵字 (檢視頁面「新關鍵字」判為題材時寫入)
+KEYWORD_PATH = Path("/mnt/d/mops/news/themes/人工/題材關鍵字_補充.csv")
+KEYWORD_HEADER = ["關鍵字", "題材", "原始擷取", "時間"]
+
+
+def load_keywords(path: Path = KEYWORD_PATH) -> dict:
+    """關鍵字 → 題材。使用者在檢視頁面確認 (並可修正用詞) 的題材關鍵字；
+    新關鍵字偵測會把這些詞加進斷詞詞典，並把它們視為該題材的既有關鍵字。
+    不寫進 mapping/題材關鍵字.csv (那個檔一改就要全量重貼歷史新聞)。"""
+    if not path.exists():
+        return {}
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        return {r["關鍵字"].strip(): r["題材"].strip() for r in csv.DictReader(f) if (r.get("關鍵字") or "").strip() and (r.get("題材") or "").strip()}
+
+
+def keyword_origins(path: Path = KEYWORD_PATH) -> set:
+    """已處理過的詞 (修正後的詞與系統原本擷取的詞都算)，檢視清單用來判斷「這個話題處理過了」。"""
+    if not path.exists():
+        return set()
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        return {x.strip() for r in csv.DictReader(f) for x in (r.get("關鍵字") or "", r.get("原始擷取") or "") if x.strip()}
+
+
+def append_keyword(term: str, theme: str, origin: str = "", path: Path = KEYWORD_PATH) -> bool:
+    if load_keywords(path).get(term) == theme:
+        return False
+    new = not path.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(KEYWORD_HEADER)
+        w.writerow([term, theme, origin, pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")])
+    return True
+
+
+def remove_keyword(term: str, theme: str, path: Path = KEYWORD_PATH) -> bool:
+    if not path.exists():
+        return False
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.reader(f))
+    for i in range(len(rows) - 1, 0, -1):
+        if len(rows[i]) >= 2 and rows[i][0].strip() == term and rows[i][1].strip() == theme:
+            del rows[i]
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                csv.writer(f).writerows(rows)
+            return True
+    return False

@@ -12,6 +12,8 @@
   未歸類個股 themes/未歸類個股.parquet (近 60 個交易日強勢 ≥3 天、沒有題材) → 選族群歸類 / 待觀察 / 略過
              待觀察的個股之後強勢天數再多 3 天會重新出現
   新關鍵字   themes/新關鍵字_歷史.parquet 近 7 天、連到 ≥2 檔的話題 → 建立或加入題材 (勾選個股) / 事件 / 雜訊
+             系統擷取的詞可以直接修正 (數據採 → 數據採集中心)，個股可用代號或名稱手動加；
+             確認的詞寫進 themes/人工/題材關鍵字_補充.csv，之後斷詞與題材判斷都會用到
              判為事件、雜訊的詞，之後的新關鍵字偵測不再列出
 
 寫入：themes/人工/決策紀錄.csv (每次點選一列)；「加入/移除/歸類/建立題材」同時寫 mapping/族群調整.csv
@@ -30,7 +32,8 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from event_rules import company_profile  # noqa: E402
 from event_rules import rules as R  # noqa: E402
-from event_rules.theme_adjust import Adjustments, Decisions, append_adjust, remove_adjust  # noqa: E402
+from event_rules.theme_adjust import (Adjustments, Decisions, append_adjust, append_keyword, keyword_origins,  # noqa: E402
+                                       remove_adjust, remove_keyword)
 
 THEMES_DIR = Path("/mnt/d/mops/news/themes")
 BIG_FAMILY, SLIM_MAX_DAYS, KW_DAYS, REWATCH_DAYS = 40, 1, 7, 3
@@ -131,16 +134,30 @@ def build_state() -> dict:
     if len(k):
         k = k[k["asof"] >= k["asof"].max() - pd.Timedelta(days=KW_DAYS)].sort_values("asof").drop_duplicates("話題", keep="last")
         k = k[k["連結個股"].str.count(",") >= 1].sort_values(["asof", "近期篇數"], ascending=False)
+        handled = keyword_origins()                  # 已確認過的詞 (含修正後的寫法)：斷詞改善後同一話題換了名字也不再重問
         for r in k.itertuples(index=False):
+            if r.話題 in handled and not latest.get(("關鍵字", r.話題)):
+                continue
             stocks = [{"code": c, "name": names.get(c, c)} for c in r.連結個股.split(",") if c]
-            extra = [{"code": c, "name": names.get(c, c)} for c in str(getattr(r, "法說相符未報導", "") or "").split(",") if c]
+            extra = [{"code": c, "name": names.get(c, c)} for c in str(getattr(r, "法說相符未報導", "") or "").split(",") if c.isdigit()]   # 舊資料沒有這欄會是 nan
             items.append({"key": r.話題, "theme": r.對應題材.split("|")[0] if r.對應題材 else r.話題,
                           "meta": f"{str(r.asof)[:10]}｜{r.類別}{'：' + r.對應題材 if r.對應題材 else ''}｜{r.近期篇數} 篇、{r.熱度倍數} 倍｜個股近 3 日 {r.個股近3日平均漲幅}%",
                           "alias": r.別名, "detail": r.個股明細, "ex": r.標題例, "stocks": stocks, "extra": extra, "done": done("關鍵字", r.話題)})
     sections["關鍵字"] = items
     prog = {kind: {"label": label, "done": sum(1 for it in sections[kind] if it["done"]), "total": len(sections[kind])} for kind, label in KINDS}
-    return {"sections": sections, "progress": prog, "families": families, "n_adjust": len(adj.rows) if adj else 0,
+    listed = _read_listed()
+    return {"sections": sections, "progress": prog, "families": families, "n_adjust": len(adj.rows) if adj else 0, "stocks": listed,
             "updated": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")}
+
+
+def _read_listed() -> list:
+    """上市櫃普通股「代號 名稱」清單 (新關鍵字卡片手動加個股的選單)。"""
+    try:
+        si = pd.read_parquet("/mnt/d/finmind_data/TaiwanStockInfo/TaiwanStockInfo.parquet", columns=["stock_id", "stock_name", "type"])
+        si = si[si["type"].isin(["twse", "tpex"]) & si["stock_id"].str.fullmatch(r"[1-9]\d{3}")].drop_duplicates("stock_id", keep="last")
+        return [f"{c} {n}" for c, n in zip(si["stock_id"], si["stock_name"])]
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def decide(body: dict) -> dict:
@@ -166,6 +183,11 @@ def decide(body: dict) -> dict:
             return {"ok": False, "error": "請填題材名稱並至少勾一檔"}
         rows += [[c, theme, "加入"] for c in codes]
     written = [r for r in rows if append_adjust(r[0], r[1], r[2], f"檢視頁面:{kind}")]
+    if kind == "關鍵字" and decision == "題材":      # 使用者可修正系統擷取的詞 (數據採 → 數據採集中心)；存成該題材的補充關鍵字
+        term = str(body.get("term", "")).strip()[:20] or key
+        if append_keyword(term, theme, key if term != key else ""):
+            written.append([term, theme, "關鍵字"])
+        note = f"詞={term}" if term != key else note
     Decisions().add(kind, key, decision, theme, note, written)
     return {"ok": True, "written": len(written)}
 
@@ -179,7 +201,7 @@ def undo() -> dict:
         if later[-1]["決定"] == "復原":
             continue
         for code, theme, action in json.loads(r.get("調整列") or "[]"):
-            remove_adjust(code, theme, action)
+            remove_keyword(code, theme) if action == "關鍵字" else remove_adjust(code, theme, action)
         dec.add(r["類別"], r["鍵"], "復原", r["題材"], f"復原 {r['決定']}")
         return {"ok": True, "undone": f"{r['類別']}｜{r['鍵']}｜{r['決定']}"}
     return {"ok": False, "error": "沒有可以復原的"}
@@ -208,12 +230,12 @@ label.ck{display:inline-flex;align-items:center;gap:4px;margin-right:10px;font-s
 <h1>族群人工檢視 <a href="/bubble" target="_blank" style="font-size:13px;font-weight:400;margin-left:12px;color:var(--acc)">新關鍵字泡泡圖 ↗</a></h1><p class="sub" id="sub"></p>
 <div class="bars" id="bars"></div>
 <div class="tools"><label><input type="checkbox" id="showDone"> 顯示已處理的</label><button class="s" id="undo">復原上一步</button><span id="hint"></span></div>
-<div id="list"></div></div><div id="msg"></div><datalist id="fams"></datalist>
+<div id="list"></div></div><div id="msg"></div><datalist id="fams"></datalist><datalist id="stk"></datalist>
 <script>
 let S = null, cur = '候選';
 const $ = id => document.getElementById(id), E = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
 const HINT = {'候選': '系統發現這檔多次跟著該族群一起走強、新聞也一起出現。確定屬於就按「加入」。', '瘦身': '這些成員幾乎沒有跟著族群走強過，留著會稀釋族群訊號。不相關就「移除」。',
-  '未歸類': '沒有任何題材的強勢股。點建議的族群，或自己選／輸入新族群名稱；看不出來就「待觀察」，之後又走強會再出現。', '關鍵字': '是可延伸的題材就勾選個股並建立／加入題材；單一事件按「事件」；得獎、展覽、例行用語按「雜訊」（之後不再出現）。'};
+  '未歸類': '沒有任何題材的強勢股。點建議的族群，或自己選／輸入新族群名稱；看不出來就「待觀察」，之後又走強會再出現。', '關鍵字': '是可延伸的題材就勾選個股並建立／加入題材（詞擷取得不好可以直接改，個股可以自己加）；單一事件按「事件」；得獎、展覽、例行用語按「雜訊」（之後不再出現）。'};
 function toast(t) { const m = $('msg'); m.textContent = t; m.style.display = 'block'; clearTimeout(toast.t); toast.t = setTimeout(() => m.style.display = 'none', 2200); }
 async function api(path, body) { const r = await fetch(path, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {}); return r.json(); }
 async function load() { S = await api('/api/state'); render(); }
@@ -245,13 +267,21 @@ function card(kind, it) {
   else { const box = E('div', 'ev'); const cks = [];
     const add = (s, on, lab) => { const l = E('label', 'ck'); const k = E('input'); k.type = 'checkbox'; k.checked = on; k.value = s.code; cks.push(k); l.append(k, s.name + (lab || '')); box.append(l); };
     for (const s of it.stocks) add(s, true); for (const s of it.extra || []) add(s, false, '（法說提過）'); c.append(box);
-    const i = themeInput(it.theme); a.append(i); B('建立／加入題材', 'p', () => act(kind, it.key, '題材', {theme: i.value, stocks: cks.filter(k => k.checked).map(k => k.value)}));
+    const more = E('div', 'act'); const si = E('input'); si.type = 'text'; si.setAttribute('list', 'stk'); si.placeholder = '加其他個股：打代號或名稱';
+    const addStock = () => { const m = si.value.trim().match(/^(\d{4})\s*(.*)$/); const hit = m ? (S.stocks || []).find(x => x.startsWith(m[1] + ' ')) : (S.stocks || []).find(x => x.split(' ')[1] === si.value.trim());
+      if (!hit) { toast('找不到這檔，請從選單選'); return; } const code = hit.slice(0, 4); if (cks.some(k => k.value === code)) { cks.find(k => k.value === code).checked = true; } else add({code: code, name: hit.slice(5)}, true, '（手動）'); si.value = ''; si.focus(); };
+    si.addEventListener('keydown', e => { if (e.key === 'Enter') addStock(); }); si.addEventListener('change', () => { if ((S.stocks || []).includes(si.value)) addStock(); });
+    const ab = E('button', 's', '加入清單'); ab.onclick = addStock; more.append(si, ab); c.append(more);
+    const tl = E('span', 'meta', '關鍵字'); const ti = E('input'); ti.type = 'text'; ti.value = it.key; ti.title = '系統擷取的詞不好可以直接改'; ti.style.width = '150px';
+    const hl = E('span', 'meta', '題材'); const i = themeInput(it.theme); a.append(tl, ti, hl, i);
+    B('建立／加入題材', 'p', () => act(kind, it.key, '題材', {theme: i.value, term: ti.value, stocks: cks.filter(k => k.checked).map(k => k.value)}));
     B('事件', '', () => act(kind, it.key, '事件')); B('雜訊', 'n', () => act(kind, it.key, '雜訊')); }
   c.append(a); return c;
 }
 function render() {
   $('sub').textContent = '更新 ' + S.updated + '　調整檔目前 ' + S.n_adjust + ' 列　每點一次即時存檔';
   const dl = $('fams'); if (!dl.children.length) for (const f of S.families) { const o = E('option'); o.value = f; dl.append(o); }
+  const sl = $('stk'); if (!sl.children.length) for (const f of S.stocks || []) { const o = E('option'); o.value = f; sl.append(o); }
   bars(); $('hint').textContent = HINT[cur];
   const L = $('list'); L.replaceChildren(); const show = $('showDone').checked;
   const items = S.sections[cur].filter(it => show || !it.done);
@@ -260,6 +290,7 @@ function render() {
   if (items.length > 60) L.append(E('div', 'empty', '還有 ' + (items.length - 60) + ' 筆，處理完上面的會自動補上'));
 }
 $('showDone').onchange = render; $('undo').onclick = async () => { const r = await api('/api/undo', {}); toast(r.ok ? '已復原：' + r.undone : r.error); await load(); };
+if (location.hash) { const h = decodeURIComponent(location.hash.slice(1)); if (HINT[h]) cur = h; }   // 可用 /#關鍵字 直接開某一欄
 load();
 </script></body></html>
 """
