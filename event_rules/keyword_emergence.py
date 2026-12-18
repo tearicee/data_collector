@@ -108,7 +108,8 @@ def load_news(asof: pd.Timestamp) -> pd.DataFrame:
     nw = nw[~nw["標題"].str.contains(ROUNDUP_RE, na=False)].drop_duplicates("標題").reset_index(drop=True)
     # 英文標題 (國外來源 sources_foreign) 不參與新關鍵字偵測：過去基準是 0，任何普通英文字 (ANNOUNCES、BILLION) 都會被當成暴增的新詞。
     # 中文字少於 4 個的標題視為英文標題。這些新聞仍會進新聞庫、貼標與評分，只是不拿來算新詞。
-    nw = nw[nw["標題"].str.count(r"[\u4e00-\u9fff]") >= MIN_CJK].reset_index(drop=True)
+    cjk = nw["標題"].map(lambda t: sum("\u4e00" <= ch <= "\u9fff" for ch in str(t)))   # 不用 str.count 的正則：Arrow 字串不支援 \u 寫法
+    nw = nw[cjk >= MIN_CJK].reset_index(drop=True)
     return nw
 
 
