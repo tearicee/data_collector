@@ -175,6 +175,25 @@ def test_group_overrides_change_family_only_in_group_layer():
             R.THEME_PARENT.clear(); R.THEME_PARENT.update(old)
 
 
+def test_english_titles_excluded_from_keyword_detection(monkey=None):
+    import pandas as pd
+    asof = pd.Timestamp("2026-12-08 20:00")
+    nw = _news(asof)
+    eng = pd.DataFrame([{"發布時間": asof - pd.Timedelta(hours=i + 1), "來源": f"外媒{i % 4}", "標題": f"TSMC announces billion dollar fab expansion plan {i}",
+                         "個股代號": "", "連結": f"http://e/{i}"} for i in range(12)])
+    tmp = pd.concat([nw, eng], ignore_index=True)
+    old = K.glob.glob, pd.read_parquet
+    K.glob.glob = lambda pat: ["x_2026-12.parquet"] if "新聞標籤" in pat else old[0](pat)
+    K.pd.read_parquet = lambda f, columns=None: tmp[columns] if columns else tmp
+    try:
+        got = K.load_news(asof)
+    finally:
+        K.glob.glob, K.pd.read_parquet = old
+    assert not got["標題"].str.contains("announces").any() and got["標題"].str.contains("後量子").any()
+    out = K.detect(got, asof, NAMES)
+    assert not out["話題"].str.contains("ANNOUNCES|BILLION|TSMC").any()
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:
