@@ -254,11 +254,12 @@ svg{width:100%;height:auto;display:block;overflow:visible}
 #tip b{font-size:15px}#tip .k{color:var(--text-secondary)}#tip div{margin-top:3px}
 table{border-collapse:collapse;width:100%;margin-top:22px;font-size:13px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--grid);vertical-align:top}
 th{color:var(--text-secondary);font-weight:600;position:sticky;top:0;background:var(--surface-1)}td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+tr.hit td{background:var(--surface-2);box-shadow:inset 0 2px 0 var(--series-1),inset 0 -2px 0 var(--series-1);transition:background .3s}
 td .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px}a{color:inherit}
 .note{color:var(--text-secondary);font-size:12px;margin-top:14px}
 </style></head><body><div class="viz-root">
 <h1>新關鍵字泡泡圖</h1>
-<p class="sub">__ASOF__ 為止近 __RECENT__ 天的標題用詞，相對之前 __BASE__ 天暴增者。股價到 __PXDAY__。泡泡越右＝越突然，越上＝連結個股近 3 日漲越多，越大＝報導越多。</p>
+<p class="sub">__ASOF__ 為止近 __RECENT__ 天的標題用詞，相對之前 __BASE__ 天暴增者。股價到 __PXDAY__。泡泡越右＝越突然，越上＝連結個股近 3 日漲越多，越大＝報導越多。點泡泡可跳到下方表格的那一列。</p>
 <div class="legend"><span><i style="background:var(--series-1)"></i>全新詞（不在題材詞庫）</span><span><i style="background:var(--series-3)"></i>既有題材出現新詞</span><span><i style="background:var(--series-2)"></i>既有題材升溫</span>
 <label><input type="checkbox" id="onlyNew"> 只看含新詞的</label></div>
 <svg id="chart" viewBox="0 0 1100 560" role="img" aria-label="新關鍵字泡泡圖：橫軸熱度倍數、縱軸連結個股近3日平均漲幅"></svg>
@@ -287,6 +288,13 @@ function showTip(d, ev) {
   const x = Math.min(ev.clientX + 14, innerWidth - tip.offsetWidth - 8), y = Math.min(ev.clientY + 14, innerHeight - tip.offsetHeight - 8);
   tip.style.left = Math.max(8, x) + 'px'; tip.style.top = Math.max(8, y) + 'px';
 }
+// 點泡泡 (或聚焦後按 Enter) → 捲到下方表格的那一列並短暫標亮
+function goRow(d) {
+  tip.style.display = 'none';
+  const tr = document.getElementById('row-' + DATA.indexOf(d)); if (!tr) return;
+  tr.scrollIntoView({behavior: 'smooth', block: 'center'});
+  document.querySelectorAll('tr.hit').forEach(x => x.classList.remove('hit')); tr.classList.add('hit'); setTimeout(() => tr.classList.remove('hit'), 4000);
+}
 function draw() {
   svg.replaceChildren();
   const only = document.getElementById('onlyNew').checked;
@@ -307,6 +315,7 @@ function draw() {
     const c = el('circle', {cx: X(d.ratio), cy: Y(d.y), r: Rr(d.n), fill: col(d), class: 'bubble', tabindex: 0, 'aria-label': d.term + '：' + d.n + ' 篇、' + d.ratio + ' 倍、個股近3日 ' + d.y + '%'});
     c.addEventListener('pointermove', e => showTip(d, e)); c.addEventListener('pointerleave', () => tip.style.display = 'none');
     c.addEventListener('focus', () => { const b = c.getBoundingClientRect(); showTip(d, {clientX: b.right, clientY: b.top}); }); c.addEventListener('blur', () => tip.style.display = 'none');
+    c.addEventListener('click', () => goRow(d)); c.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goRow(d); } });
   }
   for (const d of order) {                       // 直接標籤：由大到小放，會撞到已放的就不標 (留給滑鼠與表格)
     const w = d.term.length * 13 + 6, x = X(d.ratio), y = Y(d.y) - Rr(d.n) - 4, box = [x - w / 2, y - 13, x + w / 2, y + 3];
@@ -316,7 +325,7 @@ function draw() {
   }
   const tb = document.querySelector('#tbl tbody'); tb.replaceChildren();
   for (const d of DATA.filter(d => !only || d.cat === '全新詞')) {
-    const tr = document.createElement('tr'); const cell = (t, cls) => { const td = document.createElement('td'); if (cls) td.className = cls; td.textContent = t; tr.appendChild(td); return td; };
+    const tr = document.createElement('tr'); tr.id = 'row-' + DATA.indexOf(d); const cell = (t, cls) => { const td = document.createElement('td'); if (cls) td.className = cls; td.textContent = t; tr.appendChild(td); return td; };
     const t0 = cell(''); const dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = col(d); t0.appendChild(dot);
     if (d.link) { const a = document.createElement('a'); a.href = d.link; a.target = '_blank'; a.rel = 'noopener'; a.textContent = d.term; t0.appendChild(a); } else t0.appendChild(document.createTextNode(d.term));
     cell(d.cat + (d.theme ? '：' + d.theme : '')); cell(d.n, 'n'); cell(d.ratio + '×', 'n'); cell(d.y == null ? '—' : (d.y > 0 ? '+' : '') + d.y + '%', 'n'); cell(d.stocks || '（未連到個股）'); cell(d.head || '');
