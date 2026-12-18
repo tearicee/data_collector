@@ -49,6 +49,7 @@ COMMON_RATE, COMMON_RATIO = 0.3, 10.0              # 平常就有在出現的詞
 LINK_MIN_ARTICLES, LINK_MIN_SHARE = 2, 0.05        # 連結個股：一起被報導 ≥2 篇，且占該股近期標題的 ≥5% (台積電/鴻海 什麼新聞都會被帶到)
 LINK_SOLO_SHARE = 0.15                             # 只有 1 篇時要占該股近期標題 ≥15% (冷門股)
 PLOT_MIN_STOCKS = 2                                # 泡泡圖只畫連到 ≥2 檔的話題 (題材)；只連到 1 檔的是個股事件，留在表格
+MIN_CJK = 4                                        # 標題至少要有幾個中文字才納入 (排除英文標題)
 BASE_FLOOR = 0.1                                   # 基準日均的下限 (全新詞基準為 0，倍數用這個當分母)
 MAX_BASE_RATE = 6.0                                # 平常就每天 >6 篇的詞 (營收、法說…) 不算新關鍵字
 MERGE_JACCARD = 0.5
@@ -105,6 +106,9 @@ def load_news(asof: pd.Timestamp) -> pd.DataFrame:
     nw = pd.concat(pd.read_parquet(f, columns=["發布時間", "來源", "標題", "個股代號", "連結"]) for f in files)
     nw = nw[(nw["發布時間"] >= lo) & (nw["發布時間"] <= asof)]
     nw = nw[~nw["標題"].str.contains(ROUNDUP_RE, na=False)].drop_duplicates("標題").reset_index(drop=True)
+    # 英文標題 (國外來源 sources_foreign) 不參與新關鍵字偵測：過去基準是 0，任何普通英文字 (ANNOUNCES、BILLION) 都會被當成暴增的新詞。
+    # 中文字少於 4 個的標題視為英文標題。這些新聞仍會進新聞庫、貼標與評分，只是不拿來算新詞。
+    nw = nw[nw["標題"].str.count(r"[\u4e00-\u9fff]") >= MIN_CJK].reset_index(drop=True)
     return nw
 
 
