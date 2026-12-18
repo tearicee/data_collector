@@ -5,6 +5,7 @@
 ================================================================
 使用者 2026-12-18：手動調整盡量用選取的方式做，並要有進度條掌握進度。
 
+另外 http://localhost:8765/bubble 直接顯示最新的新關鍵字泡泡圖 (頁面右上有連結)。
 四個待辦清單，每點一次就即時存檔 (中途關掉、重開機都不會遺失)：
   候選成員   themes/候選成員.parquet 的 A 級 → 加入 / 不是 / 略過
   大籃子瘦身 成員 >40 檔的母題材裡，幾乎沒跟著族群走強過的成員 (走強 ≤1 天) → 保留 / 移除
@@ -59,8 +60,10 @@ def build_state() -> dict:
 
     def pinfo(code):
         p = prof.get(code)
-        return {"pkw": "、".join(p["kw"][:12]), "pth": "、".join(f"{k}×{v}" for k, v in list(p["themes"].items())[:4]), "pdate": p["date"],
-                "plink": p["link"]} if p else {}
+        if not p:
+            return {}
+        return {"pkw": "、".join(p["kw"][:12]), "pth": "、".join(f"{k}×{v}" for k, v in list(p["themes"].items())[:4]),
+                "psrc": f"法說 {p['date']}" if p.get("src", "法說") == "法說" else "公開資訊觀測站", "pbiz": (p.get("biz") or "")[:160], "plink": p["link"]}
 
     def done(kind, key):
         r = latest.get((kind, key))
@@ -202,7 +205,7 @@ input[type=text]{font:inherit;padding:5px 8px;border:1px solid var(--line);borde
 label.ck{display:inline-flex;align-items:center;gap:4px;margin-right:10px;font-size:13px}.tag{display:inline-block;border-radius:5px;padding:1px 8px;background:var(--bg2);font-size:12px;margin-left:8px}
 .empty{color:var(--mut);padding:30px 0;text-align:center}#msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 16px;border-radius:8px;display:none;font-size:13px}
 </style></head><body><div class="wrap">
-<h1>族群人工檢視</h1><p class="sub" id="sub"></p>
+<h1>族群人工檢視 <a href="/bubble" target="_blank" style="font-size:13px;font-weight:400;margin-left:12px;color:var(--acc)">新關鍵字泡泡圖 ↗</a></h1><p class="sub" id="sub"></p>
 <div class="bars" id="bars"></div>
 <div class="tools"><label><input type="checkbox" id="showDone"> 顯示已處理的</label><button class="s" id="undo">復原上一步</button><span id="hint"></span></div>
 <div id="list"></div></div><div id="msg"></div><datalist id="fams"></datalist>
@@ -232,7 +235,7 @@ function card(kind, it) {
   if (it.done) h.append(E('span', 'tag', '已處理：' + it.done.decision + (it.done.theme && kind !== '候選' && kind !== '瘦身' ? ' → ' + it.done.theme : '')));
   c.append(h, E('div', 'meta', it.meta));
   ev(c, '常一起走強的族群', it.co); ev(c, '同批用詞', it.alias); ev(c, '連結個股', it.detail);
-  ev(c, '法說提及題材', it.pth ? it.pth + '（' + it.pdate + '）' : ''); ev(c, '法說關鍵字', it.pkw); ev(c, '新聞', it.ex);
+  ev(c, '營運題材', it.pth ? it.pth + '（' + it.psrc + '）' : ''); ev(c, '營運關鍵字', it.pkw ? it.pkw + (it.pth ? '' : '（' + it.psrc + '）') : ''); ev(c, '主要經營業務', it.pbiz); ev(c, '新聞', it.ex);
   const a = E('div', 'act'); const B = (t, cls, fn) => { const b = E('button', cls, t); b.onclick = fn; a.append(b); return b; };
   if (kind === '候選') { B('加入', 'p', () => act(kind, it.key, '加入')); B('不是', 'n', () => act(kind, it.key, '不是')); B('略過', '', () => act(kind, it.key, '略過')); }
   else if (kind === '瘦身') { B('保留', '', () => act(kind, it.key, '保留')); B('移除', 'n', () => act(kind, it.key, '移除')); }
@@ -285,6 +288,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
         if self.path == "/api/state":
             return self._json(build_state())
+        if self.path == "/bubble":                   # 新關鍵字泡泡圖 (keyword_emergence 每天 08:10、19:40 重新產生的檔案)
+            f = THEMES_DIR / "新關鍵字泡泡圖.html"
+            return self._send(200, f.read_bytes(), "text/html; charset=utf-8") if f.exists() else self._send(404, "還沒有泡泡圖".encode(), "text/plain; charset=utf-8")
         self._send(404, b"not found", "text/plain")
 
     def do_POST(self):  # noqa: N802
