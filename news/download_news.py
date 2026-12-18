@@ -9,7 +9,10 @@
       個股代號 (market[].code)、關鍵字。
   - RSS：經濟日報 (產業/股市/國際)、科技新報、工商時報 (證券/產業/科技/政策/金融/兩岸)
       另有自由財經、中央社 (財經/產經)、MoneyDJ。
-  - Yahoo 股市 (轉載多家)、DIGITIMES (RSS 全文)、ETtoday 財經、MoneyDJ 台股/產業頻道
+  - Yahoo 股市 (轉載多家)、ETtoday 財經、MoneyDJ 台股/產業頻道
+  - DIGITIMES：RSS 只給約 110 字摘要；原文頁約 9 成是會員限定 (內文區塊只有約 120 字導言 + 會員登入表單)，
+      公開全文只有廠商新聞稿 (cnlid=13) 與「DIGITIMES Today」編輯精選。會員限定的文章只存公開導言
+      (RSS 摘要與頁面導言取較長者)，不登入、不繞過；另從原文頁補上公開的關鍵字標籤 (PAYWALL_XPATH / KEYWORD_XPATH)。
   - 中時新聞網財經：RSS/一般請求被擋，用 curl_cffi 模擬瀏覽器抓列表頁 + 原文
   - 聯合新聞網 udn.com (產經/股市；個股情報在這裡，不在 money.udn.com)：RSS 壞掉 (標題空白)，
       改用列表 API udn.com/api/more?type=cate_latest_news&cate_id=6644|6645，每頁 6 則往回翻。
@@ -20,6 +23,7 @@
   --mode poll                     抓最近 --hours 小時 (預設 6)，cron 每 15 分鐘
   --mode backfill --start --end   鉅亨逐日回補 (由新到舊)，進度存 state/，可中斷續跑
   --mode fulltext                 對已存但內文過短的 RSS 來源文章補抓完整內文
+                                  (會員限定來源預設跳過，重抓也只有導言；--paywalled 可強制納入)
 
 爬蟲禮儀：單線、每次請求間隔 1.5~3 秒 (回補每 50 次請求長休 20~40 秒)、
 429/403/5xx 指數退避、連續 5 次失敗即中止。
@@ -109,6 +113,10 @@ BODY_XPATH = {  # 原文頁的內文段落
     "ETtoday財經": "//div[@class='story']//p[not(starts-with(normalize-space(.),'▲'))]",
     "中時新聞網": "//div[contains(@class,'article-body')]//p",
 }
+# 會員限定頁的標記：內文區塊裡出現登入表單 → 公開的只有導言，不是 XPath 失效 (2026-12-18 實測 18 篇有 17 篇)
+PAYWALL_XPATH = {"DIGITIMES": "//div[contains(@class,'Article')]//form[@id='Login']"}
+# 原文頁公開的關鍵字標籤 (RSS 沒有 category 的來源用來補「關鍵字」欄)
+KEYWORD_XPATH = {"DIGITIMES": "//label[contains(@class,'dt-checkbox')]/a/text()"}
 MIN_BODY = 200  # 內文短於此視為只有摘要
 SESSION = requests.Session()
 SESSION.headers.update({
@@ -222,18 +230,38 @@ def chinatimes_rows(since: datetime) -> list:
     return rows
 
 
-def fetch_body(source: str, link: str) -> str:
-    """抓原文頁完整內文；失敗回空字串 (呼叫端保留摘要)。"""
+def parse_page(source: str, raw: str) -> dict:
+    """原文頁 HTML → {"body": 內文, "paywall": 是否會員限定, "keywords": [公開關鍵字標籤]} (不連網，可離線測試)。
+    會員限定頁的 body 是公開導言 (通常以 ... 結尾)；只剩刪節號時回空字串。"""
+    tree = lxml_html.fromstring(raw)
+    for bad in tree.xpath("//script|//style|//figure|//figcaption"):
+        bad.drop_tree()
+    ps = [re.sub(r"\s+", " ", p.text_content()).strip() for p in tree.xpath(BODY_XPATH[source])]
+    body = "\n".join(p for p in ps if p)
+    paywall = bool(source in PAYWALL_XPATH and tree.xpath(PAYWALL_XPATH[source]))
+    if paywall and not body.strip(" .…"):
+        body = ""
+    kws = []
+    for k in (tree.xpath(KEYWORD_XPATH[source]) if source in KEYWORD_XPATH else []):
+        k = re.sub(r"\s+", " ", k).strip()
+        if k and k not in kws:
+            kws.append(k)
+    return {"body": body, "paywall": paywall, "keywords": kws}
+
+
+def fetch_page(source: str, link: str) -> dict:
+    """抓原文頁並解析 (見 parse_page)；失敗回空結果 (呼叫端保留摘要)。"""
     try:
         time.sleep(random.uniform(*SLEEP))
-        tree = lxml_html.fromstring(get_html(link, source))
-        for bad in tree.xpath("//script|//style|//figure|//figcaption"):
-            bad.drop_tree()
-        ps = [re.sub(r"\s+", " ", p.text_content()).strip() for p in tree.xpath(BODY_XPATH[source])]
-        return "\n".join(p for p in ps if p)
+        return parse_page(source, get_html(link, source))
     except Exception as e:  # noqa: BLE001
         log(f"  [WARN] 內文抓取失敗 {link}: {e}")
-        return ""
+        return {"body": "", "paywall": False, "keywords": []}
+
+
+def fetch_body(source: str, link: str) -> str:
+    """抓原文頁完整內文；失敗回空字串 (呼叫端保留摘要)。"""
+    return fetch_page(source, link)["body"]
 
 
 def clean_link(link: str) -> str:
@@ -339,10 +367,16 @@ def with_fulltext(source: str, rows: list) -> list:
     """濾掉已存連結，其餘逐篇抓完整內文。"""
     have = set().union(*(store.existing_links(ym) for ym in {r["發布時間"][:7] for r in rows})) if rows else set()
     rows = [r for r in rows if r["連結"] not in have]
+    paywalled = 0
     for r in rows:
-        body = fetch_body(source, r["連結"])
-        if len(body) > len(r["內文"]):
-            r["內文"] = body
+        page = fetch_page(source, r["連結"])
+        if len(page["body"]) > len(r["內文"]):
+            r["內文"] = page["body"]
+        if page["keywords"] and not r["關鍵字"]:
+            r["關鍵字"] = ",".join(page["keywords"])
+        paywalled += page["paywall"]
+    if paywalled:
+        log(f"  {source} 新文章 {len(rows)} 篇中 {paywalled} 篇為會員限定，只存公開導言")
     return rows
 
 
@@ -397,13 +431,15 @@ def poll(hours: int) -> int:
     return 0 if ok else 1
 
 
-def fulltext() -> int:
-    """已存但內文過短的 RSS 來源文章補抓完整內文 (逐月覆寫)。"""
+def fulltext(paywalled: bool = False) -> int:
+    """已存但內文過短的 RSS 來源文章補抓完整內文 (逐月覆寫)。
+    會員限定來源 (PAYWALL_XPATH) 的短內文幾乎都是導言，重抓只是白打請求，預設跳過；paywalled=True 才納入。"""
     fixed = 0
     for path in sorted(store.DATA_DIR.glob("新聞_*.parquet")):
         import pandas as pd
         df = pd.read_parquet(path)
-        todo = df[df["來源"].isin(BODY_XPATH) & (df["內文"].str.len() < MIN_BODY)]
+        sources = set(BODY_XPATH) - (set() if paywalled else set(PAYWALL_XPATH))
+        todo = df[df["來源"].isin(sources) & (df["內文"].str.len() < MIN_BODY)]
         if todo.empty:
             continue
         bodies = {link: fetch_body(src, link) for src, link in zip(todo["來源"], todo["連結"])}
@@ -454,11 +490,12 @@ def main() -> int:
     ap.add_argument("--hours", type=int, default=6)
     ap.add_argument("--start")
     ap.add_argument("--end")
+    ap.add_argument("--paywalled", action="store_true", help="fulltext 模式也重抓會員限定來源 (DIGITIMES)")
     a = ap.parse_args()
     if a.mode == "poll":
         return poll(a.hours)
     if a.mode == "fulltext":
-        return fulltext()
+        return fulltext(a.paywalled)
     end = date.fromisoformat(a.end) if a.end else date.today() - timedelta(days=1)
     return backfill(date.fromisoformat(a.start), end)
 
