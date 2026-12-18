@@ -159,6 +159,22 @@ def test_keyword_term_can_be_corrected_and_is_learned():
         assert S.undo()["ok"] and A.load_keywords() == {} and not A.Adjustments().rows
 
 
+def test_group_overrides_change_family_only_in_group_layer():
+    from event_rules import theme_adjust as A, rules as R
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "族群歸屬調整.csv"
+        p.write_text("子題材,族群,備註\n裝潢,家居/家具,\n", encoding="utf-8-sig")
+        old = dict(R.THEME_PARENT)
+        R.THEME_PARENT.update({"裝潢": "金融/營建", "金融": "金融/營建"})
+        try:
+            assert A.family_of("裝潢", p) == "家居/家具"            # 調整檔優先
+            assert A.family_of("金融", p) == "金融/營建"            # 沒列的維持對照表母題材
+            assert A.family_of("全新題材", p) == "全新題材" and A.family_of("裝潢", Path(tmp) / "沒有這個檔.csv") == "金融/營建"
+            assert R.THEME_PARENT["裝潢"] == "金融/營建"            # 新聞評分用的對照表不被改動
+        finally:
+            R.THEME_PARENT.clear(); R.THEME_PARENT.update(old)
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

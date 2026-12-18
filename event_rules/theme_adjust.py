@@ -203,3 +203,31 @@ def remove_keyword(term: str, theme: str, path: Path = KEYWORD_PATH) -> bool:
                 csv.writer(f).writerows(rows)
             return True
     return False
+
+
+# ---------------------------------------------------------------- 族群歸屬調整 (子題材 → 族群)
+GROUP_PATH = Path("/mnt/d/mops/news/mapping/族群歸屬調整.csv")
+GROUP_HEADER = ["子題材", "族群", "備註"]
+_group_cache = {"key": None, "map": {}}
+
+
+def group_overrides(path: Path = GROUP_PATH) -> dict:
+    """子題材 → 族群。使用者 2026-12-18：傳產、金融/營建、內需/消費 這類大雜燴母題材把家具、水泥、汽車、水資源全混在一起，
+    成員雖然不常漲，但不該因此失去分類 → 把子題材各自獨立成族群 (家居/家具、水泥/建材、汽車…)。
+    只影響「族群」這一層 (族群日誌、跳空彙總、檢視頁面)；新聞評分用的 題材概念股.csv 母題材欄不動。"""
+    try:
+        key = (str(path), path.stat().st_mtime)
+    except OSError:
+        return {}
+    if _group_cache["key"] != key:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            _group_cache["map"] = {(r.get("子題材") or "").strip(): (r.get("族群") or "").strip() for r in csv.DictReader(f)
+                                   if (r.get("子題材") or "").strip() and (r.get("族群") or "").strip()}
+        _group_cache["key"] = key
+    return _group_cache["map"]
+
+
+def family_of(theme: str, path: Path = GROUP_PATH) -> str:
+    """題材所屬的族群：族群歸屬調整檔優先，其次 題材概念股.csv 的母題材，都沒有就是自己。"""
+    from event_rules import rules as R
+    return group_overrides(path).get(theme) or R.THEME_PARENT.get(theme) or theme

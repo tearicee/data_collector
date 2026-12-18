@@ -5,6 +5,8 @@
 ================================================================
 使用者 2026-12-18：手動調整盡量用選取的方式做，並要有進度條掌握進度。
 
+族群選單依筆畫數排序 (英數開頭在前)；族群名稱取自 族群歸屬調整.csv → 對照表母題材。未歸類個股卡片會顯示
+themes/人工/未歸類_建議.csv 的建議族群，可一鍵照建議歸類。
 另外 http://localhost:8765/bubble 直接顯示最新的新關鍵字泡泡圖 (頁面右上有連結)。
 四個待辦清單，每點一次就即時存檔 (中途關掉、重開機都不會遺失)：
   候選成員   themes/候選成員.parquet 的 A 級 → 加入 / 不是 / 略過
@@ -33,8 +35,8 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from event_rules import company_profile  # noqa: E402
 from event_rules import rules as R  # noqa: E402
-from event_rules.theme_adjust import (Adjustments, Decisions, append_adjust, append_keyword, keyword_origins,  # noqa: E402
-                                       remove_adjust, remove_keyword)
+from event_rules.theme_adjust import (Adjustments, Decisions, append_adjust, append_keyword, family_of, group_overrides,  # noqa: E402
+                                       keyword_origins, remove_adjust, remove_keyword)
 
 THEMES_DIR = Path("/mnt/d/mops/news/themes")
 BIG_FAMILY, SLIM_MAX_DAYS, KW_DAYS, REWATCH_DAYS = 40, 1, 7, 3
@@ -55,14 +57,16 @@ def _names() -> dict:
 
 
 REC_PATH = THEMES_DIR / "人工" / "候選成員_建議.csv"
+UNM_REC_PATH = THEMES_DIR / "人工" / "未歸類_建議.csv"   # 鍵 = 代號；建議 = 歸類/待觀察；建議子題材 = 建議的族群名稱
 
 
-def _recs() -> dict:
-    """候選成員的人工/助理判斷建議 (鍵 = 母題材|代號)：建議、信心、建議子題材、理由、依據。檔案不存在回空。"""
-    if not REC_PATH.exists():
+def _recs(path: Path = None) -> dict:
+    """判斷建議 (候選成員：鍵 = 母題材|代號；未歸類：鍵 = 代號)：建議、信心、建議子題材、理由、依據。檔案不存在回空。"""
+    path = path or REC_PATH
+    if not path.exists():
         return {}
     import csv
-    with open(REC_PATH, encoding="utf-8-sig", newline="") as f:
+    with open(path, encoding="utf-8-sig", newline="") as f:
         return {r["鍵"]: {"rec": r.get("建議", ""), "conf": r.get("信心", ""), "sub": r.get("建議子題材", ""), "why": r.get("理由", ""), "src": r.get("依據", "")}
                 for r in csv.DictReader(f) if r.get("鍵")}
 
@@ -70,8 +74,9 @@ def _recs() -> dict:
 def build_state() -> dict:
     dec, adj, prof, names = Decisions(), Adjustments(), company_profile.load(), _names()
     latest = dec.latest()
-    fam = lambda t: R.THEME_PARENT.get(t) or t
-    families = sorted({fam(t) for t in R.THEME_STOCKS} | adj.themes())
+    fam = family_of
+    families = sorted({fam(t) for t in set(R.THEME_STOCKS) | adj.themes()})      # 調整檔裡寫的若是子題材名，也折成它所屬的族群
+    regrouped = set(group_overrides().values())      # 由子題材獨立出來的族群 (家居/家具、汽車…) 本身就是同類公司，不需要瘦身
     adjusted = {(c, t) for c, t, a, _, _ in adj.rows} if adj else set()
     adj_codes = {c for c, t, a, _, _ in adj.rows if a == "加入"} if adj else set()
 
@@ -105,6 +110,8 @@ def build_state() -> dict:
         t = t[t["對照表成員"]]
         size = t.groupby("母題材")["代號"].nunique()
         for f in size[size > BIG_FAMILY].sort_values(ascending=False).index:
+            if f in regrouped:
+                continue
             g = t[(t["母題材"] == f) & (t["走強天數"] <= SLIM_MAX_DAYS)].sort_values("走強天數")
             for r in g.itertuples(index=False):
                 key = f"{f}|{r.代號}"
@@ -122,6 +129,7 @@ def build_state() -> dict:
         last = sorted(dl["日期"].unique())[-60:]
         dd = dl[dl["日期"].isin(last) & (dl["名次"] <= 3)]
         base = (dd.groupby("母題材")["日期"].nunique() / max(len(last), 1)).to_dict()
+    urecs = _recs(UNM_REC_PATH)
     if len(u):
         for r in u.itertuples(index=False):
             d = done("未歸類", r.代號)
@@ -141,7 +149,8 @@ def build_state() -> dict:
             sug = list(dict.fromkeys([k for k in p.get("themes", {}) if k in families][:3] + [k for k in sorted(co, key=lambda k: -lift[k]) if k in families][:2]))
             items.append({"key": r.代號, "code": r.代號, "name": r.名稱, "ind": r.產業, "days": int(r.強勢天數),
                           "meta": f"近 60 個交易日強勢 {r.強勢天數} 天（漲停 {r.漲停天數} 天）｜最近 {str(r.最近強勢日)[:10]}｜新聞 {r.新聞數} 則",
-                          "co": "、".join(f"{k}×{v}天（平常的 {lift[k]:.1f} 倍）" for k, v in co.items()), "ex": r.標題例, "sug": sug, **pinfo(r.代號), "done": d})
+                          "co": "、".join(f"{k}×{v}天（平常的 {lift[k]:.1f} 倍）" for k, v in co.items()), "ex": r.標題例, "sug": sug, **pinfo(r.代號),
+                          "advice": urecs.get(r.代號), "done": d})
     sections["未歸類"] = items
     # ---- 新關鍵字
     items = []
@@ -238,6 +247,7 @@ button.p{background:var(--acc);border-color:var(--acc);color:#fff}button.n{color
 .card{border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:10px}.card.done{opacity:.55}
 .card h3{margin:0 0 2px;font-size:15px}.card h3 small{color:var(--mut);font-weight:400;margin-left:8px}.meta,.ev{color:var(--mut);font-size:13px}.ev{margin-top:3px}
 .ev b{color:var(--fg);font-weight:500}.act{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:9px}
+select{font:inherit;padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg);max-width:230px}.tsel{display:inline-flex;gap:6px;align-items:center}
 input[type=text]{font:inherit;padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg);width:180px}
 label.ck{display:inline-flex;align-items:center;gap:4px;margin-right:10px;font-size:13px}.tag{display:inline-block;border-radius:5px;padding:1px 8px;background:var(--bg2);font-size:12px;margin-left:8px}
 .empty{color:var(--mut);padding:30px 0;text-align:center}
@@ -267,20 +277,34 @@ function bars() {
   const tr = E('div', 'track'), f = E('div', 'fill'); f.style.width = (t ? d / t * 100 : 100) + '%'; tr.append(f); a.append(tr); a.style.cursor = 'default'; b.prepend(a);
 }
 function ev(card, label, text) { if (!text) return; const d = E('div', 'ev'); d.append(E('b', '', label + '　'), text); card.append(d); }
-function themeInput(val) { const i = E('input'); i.type = 'text'; i.setAttribute('list', 'fams'); i.value = val || ''; i.placeholder = '選族群或輸入新名稱'; return i; }
+const STROKE = new Intl.Collator('zh-Hant-u-co-stroke');
+function famSorted() { if (!famSorted.c) famSorted.c = S.families.slice().sort((a, b) => { const x = /^[\x00-\x7f]/.test(a), y = /^[\x00-\x7f]/.test(b); return x !== y ? (x ? -1 : 1) : STROKE.compare(a, b); }); return famSorted.c; }
+// 族群下拉選單：英數開頭在前，其餘依筆畫數排序；最後一項可輸入新族群名稱。回傳的物件有 .value
+function themeInput(val) {
+  const w = E('span', 'tsel'), s = E('select'), i = E('input'); i.type = 'text'; i.placeholder = '新族群名稱'; i.style.width = '130px';
+  const o0 = E('option', '', '選族群（依筆畫）…'); o0.value = ''; s.append(o0);
+  for (const f of famSorted()) { const o = E('option', '', f); o.value = f; s.append(o); }
+  const on = E('option', '', '＋ 新族群…'); on.value = '__new__'; s.append(on);
+  const sync = () => { i.style.display = s.value === '__new__' ? '' : 'none'; };
+  if (val && S.families.includes(val)) s.value = val; else if (val) { s.value = '__new__'; i.value = val; }
+  s.onchange = () => { sync(); if (s.value === '__new__') i.focus(); }; sync(); w.append(s, i);
+  Object.defineProperty(w, 'value', {get: () => s.value === '__new__' ? i.value.trim() : s.value});
+  return w;
+}
 function card(kind, it) {
   const c = E('div', 'card' + (it.done ? ' done' : '')); const h = E('h3');
   if (kind === '關鍵字') h.textContent = it.key; else { h.textContent = it.name + ' ' + it.code; if (kind !== '未歸類') h.append(E('small', '', (kind === '候選' ? '→ ' : '在 ') + it.theme)); if (it.ind) h.append(E('small', '', it.ind)); }
   if (it.done) h.append(E('span', 'tag', '已處理：' + it.done.decision + (it.done.theme && kind !== '候選' && kind !== '瘦身' ? ' → ' + it.done.theme : '')));
   c.append(h, E('div', 'meta', it.meta));
-  if (it.advice) { const d = E('div', 'adv'); d.append(E('b', it.advice.rec === '加入' ? 'yes' : (it.advice.rec === '不加入' ? 'no' : 'hold'), '建議' + it.advice.rec), E('span', 'meta', '　信心 ' + it.advice.conf + (it.advice.sub ? '　可放：' + it.advice.sub : '')));
+  if (it.advice) { const d = E('div', 'adv'); d.append(E('b', (it.advice.rec === '加入' || it.advice.rec === '歸類') ? 'yes' : (it.advice.rec === '不加入' ? 'no' : 'hold'), '建議' + it.advice.rec + (it.advice.rec === '歸類' && it.advice.sub ? '：' + it.advice.sub : '')), E('span', 'meta', '　信心 ' + it.advice.conf + (it.advice.rec !== '歸類' && it.advice.sub ? '　可放：' + it.advice.sub : '')));
     d.append(E('div', '', it.advice.why), E('div', 'meta', '依據：' + it.advice.src)); c.append(d); }
   ev(c, '常一起走強的族群', it.co); ev(c, '同批用詞', it.alias); ev(c, '連結個股', it.detail);
   ev(c, '營運題材', it.pth ? it.pth + '（' + it.psrc + '）' : ''); ev(c, '營運關鍵字', it.pkw ? it.pkw + (it.pth ? '' : '（' + it.psrc + '）') : ''); ev(c, '主要經營業務', it.pbiz); ev(c, '新聞', it.ex);
   const a = E('div', 'act'); const B = (t, cls, fn) => { const b = E('button', cls, t); b.onclick = fn; a.append(b); return b; };
   if (kind === '候選') { B('加入', 'p', () => act(kind, it.key, '加入')); B('不是', 'n', () => act(kind, it.key, '不是')); B('略過', '', () => act(kind, it.key, '略過')); }
   else if (kind === '瘦身') { B('保留', '', () => act(kind, it.key, '保留')); B('移除', 'n', () => act(kind, it.key, '移除')); }
-  else if (kind === '未歸類') { for (const s of it.sug || []) B(s, 'p s', () => act(kind, it.key, '歸類', {theme: s}));
+  else if (kind === '未歸類') { if (it.advice && it.advice.rec === '歸類' && it.advice.sub) B('照建議：' + it.advice.sub, 'p', () => act(kind, it.key, '歸類', {theme: it.advice.sub, note: '依助理建議'}));
+    for (const s of (it.sug || []).filter(x => !(it.advice && it.advice.sub === x))) B(s, 's', () => act(kind, it.key, '歸類', {theme: s}));
     const i = themeInput(''); a.append(i); B('歸類', '', () => act(kind, it.key, '歸類', {theme: i.value}));
     B('待觀察', '', () => act(kind, it.key, '待觀察', {note: String(it.days)})); B('略過', '', () => act(kind, it.key, '略過')); }
   else { const box = E('div', 'ev'); const cks = [];

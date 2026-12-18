@@ -24,7 +24,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from event_rules import rules as R  # noqa: E402
-from event_rules.theme_adjust import Adjustments, ensure_template  # noqa: E402
+from event_rules.theme_adjust import Adjustments, ensure_template, family_of  # noqa: E402
 
 REVIEW_DIR = Path("/mnt/d/mops/news/review")
 THEME_LOG = Path("/mnt/d/mops/news/themes/族群日誌_重建.parquet")
@@ -37,7 +37,7 @@ def _read(path: Path) -> pd.DataFrame:
 
 def family_map(day=None, adj=None) -> dict:
     """個股 → 所屬母題材 (套用 mapping/族群調整.csv 在該日有效的加入/移除；調整檔的新題材名自成一族)。"""
-    fam = lambda t: R.THEME_PARENT.get(t) or t
+    fam = family_of
     adj = adj if adj is not None else Adjustments()
     day = pd.Timestamp(day) if day else pd.Timestamp.now()
     out = defaultdict(set)

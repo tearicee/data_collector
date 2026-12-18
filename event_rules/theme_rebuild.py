@@ -44,7 +44,7 @@ from scipy.stats import hypergeom
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from event_rules import rules as R  # noqa: E402
 from event_rules.freshness import ROUNDUP_RE  # noqa: E402
-from event_rules.theme_adjust import Adjustments  # noqa: E402
+from event_rules.theme_adjust import Adjustments, family_of  # noqa: E402
 
 PRICE_GLOB = "/mnt/d/finmind_data/TaiwanStockPrice/*/TaiwanStockPrice_*.parquet"
 STOCK_INFO = "/mnt/d/finmind_data/TaiwanStockInfo/TaiwanStockInfo.parquet"
@@ -134,7 +134,7 @@ def apply_adjustments(baskets: dict, adj, columns) -> tuple:
 
 
 def family(t: str) -> str:
-    return R.THEME_PARENT.get(t) or t
+    return family_of(t)                             # 族群歸屬調整.csv 優先，其次對照表的母題材
 
 
 def reaction_days(times: pd.Series, days: list) -> list:

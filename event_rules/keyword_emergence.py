@@ -35,7 +35,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from event_rules import rules as R  # noqa: E402
 from event_rules.freshness import ROUNDUP_RE  # noqa: E402
-from event_rules.theme_adjust import Decisions, load_keywords  # noqa: E402
+from event_rules.theme_adjust import Decisions, family_of, load_keywords  # noqa: E402
 from event_rules import company_profile  # noqa: E402
 
 NEWS_TAGGED = "/mnt/d/mops/news/tagged/新聞標籤_*.parquet"
@@ -152,7 +152,7 @@ def detect(nw: pd.DataFrame, asof: pd.Timestamp, names: dict) -> pd.DataFrame:
     for w, t in load_keywords().items():
         by_theme[t].append(re.escape(w))
     theme_rx += [(t, re.compile("|".join(ws), re.I)) for t, ws in by_theme.items()]
-    fam = lambda t: R.THEME_PARENT.get(t) or t
+    fam = family_of
     stock_fams = defaultdict(set)
     for t, lst in R.THEME_STOCKS.items():
         for c in lst:
