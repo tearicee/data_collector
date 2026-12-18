@@ -20,6 +20,7 @@ import pandas as pd
 import requests
 
 STOCK_INFO = "/mnt/d/finmind_data/TaiwanStockInfo/TaiwanStockInfo.parquet"
+INDUSTRY_GLOB = "/mnt/d/mops/MopsIndustry/*/MopsIndustry_*.parquet"
 OUT = Path("/mnt/d/mops/news/themes/公司基本資料.parquet")
 URL = "https://mops.twse.com.tw/mops/api/t05st03"
 HEADERS = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
@@ -28,6 +29,14 @@ SLEEP, MAX_FAIL, REFRESH_DAYS, SAVE_EVERY = 1.6, 6, 120, 50
 
 
 def universe() -> list:
+    """現行上市櫃公司：用每天更新的產業類別清單 (common/download_industry_class.py)。
+    不用 FinMind 的 TaiwanStockInfo —— 那份含歷年已下市、停止公開發行的代號 (2026-12-18 查過：
+    查無資料的 155 家全部是這類，MOPS 回「已下市」或「不繼續公開發行」)，每次都去查只是白費請求。"""
+    import glob
+    files = sorted(glob.glob(INDUSTRY_GLOB))
+    if files:
+        ind = pd.read_parquet(files[-1], columns=["stock_id"])
+        return sorted(c for c in ind["stock_id"].astype(str).unique() if len(c) == 4 and c[0] in "123456789" and c.isdigit())
     si = pd.read_parquet(STOCK_INFO, columns=["stock_id", "type"]).drop_duplicates("stock_id", keep="last")
     return sorted(si.loc[si["type"].isin(["twse", "tpex"]) & si["stock_id"].str.fullmatch(r"[1-9]\d{3}"), "stock_id"])
 
