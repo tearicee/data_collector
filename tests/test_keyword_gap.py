@@ -125,6 +125,14 @@ def test_family_level_removal_applies_to_child_baskets():
     assert b["大族群-甲"] == ["1001", "1003"] and b["大族群-乙"] == ["1004", "1005"] and b["別的"] == ["1002", "1009"]
 
 
+def test_business_items_from_mops_main_business():
+    from event_rules.company_profile import business_items
+    assert business_items("各種積體電路及模組之設計、製造、測試及銷售、各種積體電路應用軟體之研究、開發及銷售")[:3] == ["積體電路", "模組", "積體電路應用軟體"]
+    assert business_items("1.CC01080電子零組件製造業 2.F401010國際貿易業 3.I301010資訊軟體服務業") == ["電子零組件", "資訊軟體"]
+    assert business_items("新藥研發") == ["新藥"] and business_items("") == []
+    assert "前各項" not in "".join(business_items("光電繼電器、光耦合器等電子零組件製造買賣。前各項有關進出口貿易業務。"))
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

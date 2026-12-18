@@ -8,7 +8,10 @@
   法說提及題材   題材關鍵字.csv 的正則命中的題材與次數 (公司自己講到的題材，比新聞共現可靠)
   營運關鍵字     jieba 斷詞後，相對全體公司的特徵詞 (TF-IDF)；產品、技術、客戶類的詞
   分段文字       產品組合 / 新產品新技術 / 下游客戶 / 上游廠商 / 公司展望 (有的才列)，供檢視頁面顯示
-輸出 D:/mops/news/themes/個股營運標籤.parquet (一家公司一列)。沒開法說的公司不在表內 (之後由公開資訊觀測站補)。
+沒開法說的公司 (使用者 2026-12-18)：用公開資訊觀測站「主要經營業務」(event_rules/company_basic.py 抓的 公司基本資料.parquet) 補：
+  營運關鍵字 = 業務項目逐項拆開 (去掉 製造/買賣/銷售 等尾綴)；提及題材 = 同一套題材正則。來源欄標明 法說 / 公開資訊觀測站。
+  有法說的公司也把主要經營業務放進「分段」供檢視頁面顯示。
+輸出 D:/mops/news/themes/個股營運標籤.parquet (一家公司一列)。
 用法：python -m event_rules.company_profile
 """
 import glob
@@ -27,6 +30,10 @@ from event_rules import rules as R  # noqa: E402
 CALL_GLOB = "/mnt/d/mops/news/earnings_call/法說摘要_*.parquet"
 OUT = Path("/mnt/d/mops/news/themes/個股營運標籤.parquet")
 MAX_CALLS, TOP_KW = 2, 20
+BASIC = Path("/mnt/d/mops/news/themes/公司基本資料.parquet")
+BIZ_TAIL_RE = re.compile(r"(之|的)?(研究|研發|開發|設計|製造|加工|買賣|銷售|進出口|代理|經銷|批發|零售|租賃|安裝|維修|測試|服務|業務|貿易|及|與|等)+業?$")
+BIZ_HEAD_RE = re.compile(r"^(各種|各類|各式|各項|其他|一般|有關|前述|上述|前各項|相關)+")
+BIZ_DROP_RE = re.compile(r"^(國際|輸出業|製造輸出業|除許可業務外|得經營|法令非禁止|國際貿易|進出口貿易|設計|製造|測試|銷售|買賣|研究|開發|服務)?$|經營法令|許可業務")
 SECTIONS = ["產品組合", "新產品／新技術", "下游客戶", "上游廠商", "公司展望、未來成長動能", "市場競爭策略", "訂單"]
 EN_STOP = set("THE OF AND TO IN FOR ON WITH IS ARE WAS WERE BE BEEN OUR WE WILL THAT THIS AS AT BY FROM IT ITS AN OR NOT HAVE HAS HAD YOU YOUR THEY THEIR ALSO SO IF BUT CAN "
               "MORE NEXT NEW YEAR QUARTER THANK DR MR MS LET US ALL ANY WHICH WHAT ABOUT VERY MUCH WOULD COULD SHOULD THERE THAN THEN INTO OVER UP DOWN OUT".split())
@@ -92,8 +99,39 @@ def build() -> pd.DataFrame:
                 th[fam(k)] += c
         rows.append({"代號": code, "名稱": last["公司名稱"], "法說日期": last["法說日期"], "連結": last["連結"],
                      "營運關鍵字": "、".join(w for w, _ in kws), "法說提及題材": json.dumps(dict(th.most_common(8)), ensure_ascii=False),
-                     "分段": json.dumps(sect, ensure_ascii=False), "字數": len(text)})
-    return pd.DataFrame(rows)
+                     "分段": json.dumps(sect, ensure_ascii=False), "字數": len(text), "來源": "法說", "主要經營業務": ""})
+    out = pd.DataFrame(rows)
+    if not BASIC.exists():
+        return out
+    b = pd.read_parquet(BASIC)
+    b = b[b["主要經營業務"].fillna("") != ""]
+    biz = dict(zip(b["代號"], b["主要經營業務"]))
+    if len(out):                                     # 有法說的公司：主要經營業務只當補充顯示
+        out["主要經營業務"] = out["代號"].map(biz).fillna("")
+    have = set(out["代號"]) if len(out) else set()
+    extra = []
+    for r in b[~b["代號"].isin(have)].itertuples(index=False):
+        th = Counter()
+        for k, rx in theme_rx:
+            c = len(rx.findall(r.主要經營業務))
+            if c:
+                th[fam(k)] += c
+        extra.append({"代號": r.代號, "名稱": re.sub(r"股份有限公司|有限公司", "", r.名稱), "法說日期": "", "連結": "",
+                      "營運關鍵字": "、".join(business_items(r.主要經營業務)[:TOP_KW]), "法說提及題材": json.dumps(dict(th.most_common(8)), ensure_ascii=False),
+                      "分段": "{}", "字數": len(r.主要經營業務), "來源": "公開資訊觀測站", "主要經營業務": r.主要經營業務})
+    return pd.concat([out, pd.DataFrame(extra)], ignore_index=True)
+
+
+def business_items(text: str) -> list:
+    """主要經營業務 → 逐項的業務/產品名稱 (去掉營業項目代碼、編號、製造買賣等尾綴、法條式敘述)。"""
+    t = re.sub(r"[（(][^）)]{0,30}[）)]|[A-Z]{1,2}\d{5,6}|\d+\s*[.、)）]", " ", text or "")
+    out = []
+    for seg in re.split(r"[、，,。；;．:：\n\s]+|及|與", t):
+        w = BIZ_HEAD_RE.sub("", seg.strip(" -"))
+        w = BIZ_TAIL_RE.sub("", w)
+        if 2 <= len(w) <= 14 and not BIZ_DROP_RE.search(w) and w not in out:
+            out.append(w)
+    return out
 
 
 def load() -> dict:
@@ -101,8 +139,10 @@ def load() -> dict:
     if not OUT.exists():
         return {}
     d = pd.read_parquet(OUT)
+    if "來源" not in d:
+        d = d.assign(來源="法說", 主要經營業務="")
     return {r.代號: {"kw": [w for w in r.營運關鍵字.split("、") if w], "themes": json.loads(r.法說提及題材), "date": r.法說日期,
-                     "sect": json.loads(r.分段), "link": r.連結} for r in d.itertuples(index=False)}
+                     "sect": json.loads(r.分段), "link": r.連結, "src": r.來源, "biz": r.主要經營業務} for r in d.itertuples(index=False)}
 
 
 def main() -> int:
@@ -112,7 +152,7 @@ def main() -> int:
         return 0
     OUT.parent.mkdir(parents=True, exist_ok=True)
     out.to_parquet(OUT, index=False)
-    print(f"個股營運標籤 {len(out)} 家 (法說 {out['法說日期'].min()}~{out['法說日期'].max()})")
+    print(f"個股營運標籤 {len(out)} 家：{out['來源'].value_counts().to_dict()}")
     for c in ("8272", "6590", "3529", "5274"):
         r = out[out["代號"] == c]
         if len(r):
