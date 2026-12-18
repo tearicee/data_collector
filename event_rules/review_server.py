@@ -16,6 +16,7 @@
              確認的詞寫進 themes/人工/題材關鍵字_補充.csv，之後斷詞與題材判斷都會用到
              判為事件、雜訊的詞，之後的新關鍵字偵測不再列出
 
+候選成員卡片會顯示 themes/人工/候選成員_建議.csv 的判斷 (建議、信心、理由、依據)；勾「只看略過／待觀察的」可回頭重新決定。
 寫入：themes/人工/決策紀錄.csv (每次點選一列)；「加入/移除/歸類/建立題材」同時寫 mapping/族群調整.csv
       (族群日誌重建與跳空族群彙總會套用；新聞評分用的 題材概念股.csv 不動)。「復原上一步」會連調整檔一起還原。
 只綁 127.0.0.1，並檢查 Host 標頭，只有本機瀏覽器能用。
@@ -53,6 +54,19 @@ def _names() -> dict:
         return {}
 
 
+REC_PATH = THEMES_DIR / "人工" / "候選成員_建議.csv"
+
+
+def _recs() -> dict:
+    """候選成員的人工/助理判斷建議 (鍵 = 母題材|代號)：建議、信心、建議子題材、理由、依據。檔案不存在回空。"""
+    if not REC_PATH.exists():
+        return {}
+    import csv
+    with open(REC_PATH, encoding="utf-8-sig", newline="") as f:
+        return {r["鍵"]: {"rec": r.get("建議", ""), "conf": r.get("信心", ""), "sub": r.get("建議子題材", ""), "why": r.get("理由", ""), "src": r.get("依據", "")}
+                for r in csv.DictReader(f) if r.get("鍵")}
+
+
 def build_state() -> dict:
     dec, adj, prof, names = Decisions(), Adjustments(), company_profile.load(), _names()
     latest = dec.latest()
@@ -76,12 +90,13 @@ def build_state() -> dict:
     # ---- 候選成員 A 級
     items = []
     c = _read("候選成員")
+    recs = _recs()
     if len(c):
         for r in c[c["等級"] == "A"].itertuples(index=False):
             key = f"{r.母題材}|{r.代號}"
             items.append({"key": key, "code": r.代號, "name": r.名稱, "theme": r.母題材, "ind": r.產業,
                           "meta": f"一起走強 {r.一起走強天數} 天（該股共強勢 {r.該股強勢天數} 天）｜共現新聞 {r.共現新聞數} 篇｜{'已有其他題材' if r.已有其他題材 else '目前沒有任何題材'}",
-                          "ex": r.新聞例, **pinfo(r.代號), "done": done("候選", key)})
+                          "ex": r.新聞例, **pinfo(r.代號), "advice": recs.get(key), "done": done("候選", key)})
     sections["候選"] = items
     # ---- 大籃子瘦身
     items = []
@@ -225,11 +240,13 @@ button.p{background:var(--acc);border-color:var(--acc);color:#fff}button.n{color
 .ev b{color:var(--fg);font-weight:500}.act{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:9px}
 input[type=text]{font:inherit;padding:5px 8px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg);width:180px}
 label.ck{display:inline-flex;align-items:center;gap:4px;margin-right:10px;font-size:13px}.tag{display:inline-block;border-radius:5px;padding:1px 8px;background:var(--bg2);font-size:12px;margin-left:8px}
-.empty{color:var(--mut);padding:30px 0;text-align:center}#msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 16px;border-radius:8px;display:none;font-size:13px}
+.empty{color:var(--mut);padding:30px 0;text-align:center}
+.adv{border-left:3px solid var(--acc);background:var(--bg2);border-radius:0 8px 8px 0;padding:8px 12px;margin:8px 0 4px;font-size:13px}
+.adv b{font-size:14px}.adv b.yes{color:var(--ok)}.adv b.no{color:var(--bad)}.adv b.hold{color:var(--mut)}#msg{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 16px;border-radius:8px;display:none;font-size:13px}
 </style></head><body><div class="wrap">
 <h1>族群人工檢視 <a href="/bubble" target="_blank" style="font-size:13px;font-weight:400;margin-left:12px;color:var(--acc)">新關鍵字泡泡圖 ↗</a></h1><p class="sub" id="sub"></p>
 <div class="bars" id="bars"></div>
-<div class="tools"><label><input type="checkbox" id="showDone"> 顯示已處理的</label><button class="s" id="undo">復原上一步</button><span id="hint"></span></div>
+<div class="tools"><label><input type="checkbox" id="showDone"> 顯示已處理的</label><label><input type="checkbox" id="onlySkip"> 只看略過／待觀察的（重新決定）</label><button class="s" id="undo">復原上一步</button><span id="hint"></span></div>
 <div id="list"></div></div><div id="msg"></div><datalist id="fams"></datalist><datalist id="stk"></datalist>
 <script>
 let S = null, cur = '候選';
@@ -256,6 +273,8 @@ function card(kind, it) {
   if (kind === '關鍵字') h.textContent = it.key; else { h.textContent = it.name + ' ' + it.code; if (kind !== '未歸類') h.append(E('small', '', (kind === '候選' ? '→ ' : '在 ') + it.theme)); if (it.ind) h.append(E('small', '', it.ind)); }
   if (it.done) h.append(E('span', 'tag', '已處理：' + it.done.decision + (it.done.theme && kind !== '候選' && kind !== '瘦身' ? ' → ' + it.done.theme : '')));
   c.append(h, E('div', 'meta', it.meta));
+  if (it.advice) { const d = E('div', 'adv'); d.append(E('b', it.advice.rec === '加入' ? 'yes' : (it.advice.rec === '不加入' ? 'no' : 'hold'), '建議' + it.advice.rec), E('span', 'meta', '　信心 ' + it.advice.conf + (it.advice.sub ? '　可放：' + it.advice.sub : '')));
+    d.append(E('div', '', it.advice.why), E('div', 'meta', '依據：' + it.advice.src)); c.append(d); }
   ev(c, '常一起走強的族群', it.co); ev(c, '同批用詞', it.alias); ev(c, '連結個股', it.detail);
   ev(c, '營運題材', it.pth ? it.pth + '（' + it.psrc + '）' : ''); ev(c, '營運關鍵字', it.pkw ? it.pkw + (it.pth ? '' : '（' + it.psrc + '）') : ''); ev(c, '主要經營業務', it.pbiz); ev(c, '新聞', it.ex);
   const a = E('div', 'act'); const B = (t, cls, fn) => { const b = E('button', cls, t); b.onclick = fn; a.append(b); return b; };
@@ -283,13 +302,13 @@ function render() {
   const dl = $('fams'); if (!dl.children.length) for (const f of S.families) { const o = E('option'); o.value = f; dl.append(o); }
   const sl = $('stk'); if (!sl.children.length) for (const f of S.stocks || []) { const o = E('option'); o.value = f; sl.append(o); }
   bars(); $('hint').textContent = HINT[cur];
-  const L = $('list'); L.replaceChildren(); const show = $('showDone').checked;
-  const items = S.sections[cur].filter(it => show || !it.done);
+  const L = $('list'); L.replaceChildren(); const show = $('showDone').checked, skip = $('onlySkip').checked;
+  const items = S.sections[cur].filter(it => skip ? (it.done && (it.done.decision === '略過' || it.done.decision === '待觀察')) : (show || !it.done));
   if (!items.length) L.append(E('div', 'empty', S.sections[cur].length ? '這一項都處理完了 🎉' : '目前沒有待處理的項目'));
   for (const it of items.slice(0, 60)) L.append(card(cur, it));
   if (items.length > 60) L.append(E('div', 'empty', '還有 ' + (items.length - 60) + ' 筆，處理完上面的會自動補上'));
 }
-$('showDone').onchange = render; $('undo').onclick = async () => { const r = await api('/api/undo', {}); toast(r.ok ? '已復原：' + r.undone : r.error); await load(); };
+$('showDone').onchange = render; $('onlySkip').onchange = render; $('undo').onclick = async () => { const r = await api('/api/undo', {}); toast(r.ok ? '已復原：' + r.undone : r.error); await load(); };
 if (location.hash) { const h = decodeURIComponent(location.hash.slice(1)); if (HINT[h]) cur = h; }   // 可用 /#關鍵字 直接開某一欄
 load();
 </script></body></html>
