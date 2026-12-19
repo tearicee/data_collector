@@ -188,6 +188,26 @@ def test_event_decision_goes_to_calendar_and_mutes_only_temporarily():
             S.THEMES_DIR = old
 
 
+def test_event_link_connects_member_events_and_recalls_recorded_events():
+    from event_rules import theme_adjust as A, event_link as L, event_calendar as C
+    with _tmp_manual_files():
+        members = {"機器人": {"9921", "6590"}, "資安": {"6590"}}
+        me = pd.DataFrame([{"日期": pd.Timestamp("2026-12-22"), "類型": "法說會", "個股": "6590", "名稱": "普鴻", "目的": "", "熱度": 3.0, "主旨": "", "發布時間": pd.Timestamp("2026-12-18")},
+                           {"日期": pd.Timestamp("2026-12-23"), "類型": "法說會", "個股": "2330", "名稱": "台積電", "目的": "", "熱度": 9.0, "主旨": "", "發布時間": pd.Timestamp("2026-12-18")}])
+        A.append_event("2026-12-24", "換股", ["9921"], "某某換股案", "換股")
+        man = C.manual_events(pd.Timestamp("2026-12-21"), pd.Timestamp("2027-01-03"), NAMES)
+        lk = L.links(me, man, members)
+        assert set(zip(lk["族群"], lk["類型"], lk["個股"])) == {("機器人", "法說會", "6590"), ("資安", "法說會", "6590"), ("機器人", "人工事件", "9921")}   # 台積電不在任何族群 → 不連
+        txt = L.fmt({"links": lk, "triggers": {"機器人": ["上榜 12/18 第1名"], "軟體": ["上榜 12/15 第2名"]}, "recalls": [], "lo": pd.Timestamp("2026-12-21"), "hi": pd.Timestamp("2027-01-03")})
+        assert "**機器人**（上榜 12/18 第1名）" in txt and "12/22 法說會：普鴻" in txt and "12/24 人工事件：換股（巨大）" in txt
+        assert "升溫但視窗內沒有連到事件：軟體" in txt and "**資安**" not in txt              # 資安沒升溫、只有 1 件 → 不列
+        t0 = pd.Timestamp(A.load_events()[0]["時間"])
+        titles = pd.DataFrame({"標題": ["甲乙換股案過關", "丙丁宣布換股", "舊聞：換股", "無關"],
+                               "發布時間": [t0 + pd.Timedelta(hours=1), t0 + pd.Timedelta(hours=2), t0 - pd.Timedelta(days=1), t0 + pd.Timedelta(hours=3)]})
+        rc = L.recalls(t0 + pd.Timedelta(days=1), titles, NAMES)
+        assert len(rc) == 1 and rc[0]["事件"] == "換股" and rc[0]["篇數"] == 2 and rc[0]["個股"] == "巨大"     # 記錄之前的舊聞不算
+
+
 def test_group_overrides_change_family_only_in_group_layer():
     from event_rules import theme_adjust as A, rules as R
     with tempfile.TemporaryDirectory() as tmp:

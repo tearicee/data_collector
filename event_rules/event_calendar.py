@@ -13,6 +13,7 @@
   3. 預期：同一視窗的新聞句子裡帶 預期/預估/共識/可望/看好/料/目標 的句子，對到事件或個股 → 存成資料 (第二層)，
      之後第三層拿實際結果對它。
 
+另接一則「族群前向連結」(event_rules/event_link.py)：升溫族群 × 視窗起兩週的公司事件與人工事件。
 輸出：D:/mops/news/calendar/事件日曆_YYYY-MM-DD.parquet (起算日)、預期_YYYY-MM.parquet (累積，鍵 = 來源連結+句子前 40 字)
       Discord 一則 (經 push_discord.guarded_send，key = calendar-<起算日>)
 用法：python -m event_rules.event_calendar                 # 週六 21:00 cron：下週一到下週日
@@ -254,12 +255,23 @@ def main() -> int:
     start = pd.Timestamp(a.start) if a.start else (asof.normalize() + pd.Timedelta(days=(7 - asof.weekday()) % 7 or 7))
     ne, me, exp, lo, hi = build(asof, start)
     msg = fmt(ne, me, lo, hi, asof)
+    try:                                             # 族群前向連結 (event_link)：升溫族群 × 視窗內的公司事件與人工事件，接在日曆後面
+        from event_rules import event_link as L
+        link = L.build(asof, start=lo, days=14)
+        ltxt = L.fmt(link)
+    except Exception as e:  # noqa: BLE001
+        link, ltxt = None, f"**族群前向連結**：失敗 ({type(e).__name__}: {str(e)[:80]})"
     print(msg)
+    print("\n" + ltxt if ltxt else "")
     print(f"\n[新聞事件 {len(ne)} (高頻 {int((ne['類型'] == '高頻數據').sum()) if len(ne) else 0})、公司事件 {len(me)}、預期句 {len(exp)}]")
     if not a.dry:
         save(ne, me, exp, lo, asof)
         from event_rules import push_discord as P
-        P.guarded_send([{"key": f"calendar-{lo:%Y-%m-%d}", "time": pd.Timestamp.now(), "score": 10.0, "text": msg}])
+        items = [{"key": f"calendar-{lo:%Y-%m-%d}", "time": pd.Timestamp.now(), "score": 10.0, "text": msg}]
+        if link is not None and ltxt:
+            L.save(link, asof)
+            items.append({"key": f"calendar-link-{lo:%Y-%m-%d}", "time": pd.Timestamp.now(), "score": 10.0, "text": ltxt})
+        P.guarded_send(items)
     return 0
 
 
