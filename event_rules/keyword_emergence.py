@@ -139,7 +139,7 @@ def detect(nw: pd.DataFrame, asof: pd.Timestamp, names: dict) -> pd.DataFrame:
         if base_rate > MAX_BASE_RATE or ratio < (COMMON_RATIO if base_rate >= COMMON_RATE else MIN_RATIO) or len({src[i] for i in ids}) < MIN_SOURCES:
             continue
         cands.append({"詞": w, "ids": ids, "n": n, "base_rate": base_rate, "ratio": ratio, "score": n * math.log(ratio)})
-    noise = Decisions().noise_terms()                # 檢視頁面判為「雜訊/事件」的詞不再列出
+    noise = Decisions().noise_terms(asof)            # 檢視頁面判為「雜訊」的詞不再列出；「事件」只靜音 14 天 (theme_adjust.EVENT_MUTE_DAYS)
     cands = [c for c in cands if c["詞"] not in noise]
     cands.sort(key=lambda x: -x["score"])
     topics = []                                      # 報導集合重疊的詞併成同一話題

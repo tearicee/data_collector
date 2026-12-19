@@ -23,7 +23,8 @@ def _tmp_manual_files():
     with tempfile.TemporaryDirectory() as tmp:
         adj, dec, kwp = Path(tmp) / "族群調整.csv", Path(tmp) / "決策紀錄.csv", Path(tmp) / "題材關鍵字_補充.csv"
         new = {A.append_adjust: ("", adj), A.remove_adjust: (adj,), A.Decisions.__init__: (dec,), A.ensure_template: (adj,), A.Adjustments.__init__: (adj,),
-               A.load_keywords: (kwp,), A.keyword_origins: (kwp,), A.append_keyword: ("", kwp), A.remove_keyword: (kwp,)}
+               A.load_keywords: (kwp,), A.keyword_origins: (kwp,), A.append_keyword: ("", kwp), A.remove_keyword: (kwp,),
+               A.load_events: (Path(tmp) / "人工事件.csv",), A.append_event: ((), "", "", Path(tmp) / "人工事件.csv"), A.remove_event: (Path(tmp) / "人工事件.csv",)}
         saved = {f: f.__defaults__ for f in new}
         for f, d in new.items():
             f.__defaults__ = d
@@ -157,6 +158,34 @@ def test_keyword_term_can_be_corrected_and_is_learned():
         tok = K.make_tokenizer(NAMES)                                                 # 修正後的詞之後會被當成一個完整的詞
         assert "數據採集中心" in tok("和椿打造機器人數據採集中心 明年量產")
         assert S.undo()["ok"] and A.load_keywords() == {} and not A.Adjustments().rows
+
+
+def test_event_decision_goes_to_calendar_and_mutes_only_temporarily():
+    from event_rules import theme_adjust as A, review_server as S, event_calendar as C
+    with _tmp_manual_files():
+        old, S.THEMES_DIR = S.THEMES_DIR, Path(tempfile.mkdtemp())            # 不讀 D 槽的新關鍵字歷史
+        try:
+            assert S.decide({"kind": "關鍵字", "key": "換股", "decision": "事件", "date": "2026-12-22", "stocks": ["2330", "9921"]})["ok"]
+            ev = A.load_events()
+            assert len(ev) == 1 and ev[0]["日期"] == "2026-12-22" and ev[0]["事件"] == "換股" and ev[0]["個股"] == "2330,9921"
+            now = pd.Timestamp.now()
+            dec = A.Decisions()
+            assert "換股" in dec.noise_terms(now) and "換股" in dec.noise_terms(now + pd.Timedelta(days=A.EVENT_MUTE_DAYS - 1))
+            assert "換股" not in dec.noise_terms(now + pd.Timedelta(days=A.EVENT_MUTE_DAYS + 1))      # 不再永久封鎖
+            row = dec.latest("關鍵字")[("關鍵字", "換股")]
+            assert not S._event_expired(row, now.normalize()) and S._event_expired(row, now.normalize() + pd.Timedelta(days=A.EVENT_MUTE_DAYS + 1))
+            m = C.manual_events(pd.Timestamp("2026-12-21"), pd.Timestamp("2026-12-27"), NAMES)
+            assert len(m) == 1 and m.iloc[0]["類型"] == "人工事件" and "換股（台積電、巨大）" in m.iloc[0]["事件"]
+            assert C.manual_events(pd.Timestamp("2026-12-28"), pd.Timestamp("2027-01-03"), NAMES).empty
+            assert "換股" in C.fmt(m, pd.DataFrame(), pd.Timestamp("2026-12-21"), pd.Timestamp("2026-12-27"), now)
+            S.decide({"kind": "關鍵字", "key": "換股", "decision": "事件", "date": "2026-12-23", "term": "東元換股", "stocks": ["2330"]})   # 改日期重按：只留新的
+            ev = A.load_events()
+            assert [(e["日期"], e["事件"], e["話題"]) for e in ev] == [("2026-12-23", "東元換股", "換股")]
+            assert S.undo()["ok"] and A.load_events() == [] and "換股" not in A.Decisions().noise_terms(now)      # 復原：事件列拿掉、該詞回到未決定
+            S.decide({"kind": "關鍵字", "key": "精品獎", "decision": "雜訊"})
+            assert "精品獎" in A.Decisions().noise_terms(now + pd.Timedelta(days=400)) and A.load_events() == []   # 雜訊仍永久
+        finally:
+            S.THEMES_DIR = old
 
 
 def test_group_overrides_change_family_only_in_group_layer():
