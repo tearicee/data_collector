@@ -168,12 +168,13 @@ def test_event_decision_goes_to_calendar_and_mutes_only_temporarily():
             assert S.decide({"kind": "關鍵字", "key": "換股", "decision": "事件", "date": "2026-12-22", "stocks": ["2330", "9921"]})["ok"]
             ev = A.load_events()
             assert len(ev) == 1 and ev[0]["日期"] == "2026-12-22" and ev[0]["事件"] == "換股" and ev[0]["個股"] == "2330,9921"
-            now = pd.Timestamp.now()
+            now, ev_day = pd.Timestamp.now(), pd.Timestamp("2026-12-22")
             dec = A.Decisions()
-            assert "換股" in dec.noise_terms(now) and "換股" in dec.noise_terms(now + pd.Timedelta(days=A.EVENT_MUTE_DAYS - 1))
-            assert "換股" not in dec.noise_terms(now + pd.Timedelta(days=A.EVENT_MUTE_DAYS + 1))      # 不再永久封鎖
+            assert "換股" in dec.noise_terms(ev_day) and "換股" in dec.noise_terms(ev_day + pd.Timedelta(days=A.EVENT_MUTE_DAYS - 1))
+            assert "換股" not in dec.noise_terms(ev_day + pd.Timedelta(days=A.EVENT_MUTE_DAYS + 1))   # 不再永久封鎖；從事件日期起算 (回補舊事件不會靜音到未來)
             row = dec.latest("關鍵字")[("關鍵字", "換股")]
-            assert not S._event_expired(row, now.normalize()) and S._event_expired(row, now.normalize() + pd.Timedelta(days=A.EVENT_MUTE_DAYS + 1))
+            assert not S._event_expired(row, ev_day) and S._event_expired(row, ev_day + pd.Timedelta(days=A.EVENT_MUTE_DAYS + 1))
+            assert A.event_mute_until({"時間": "2026-12-18 09:50:00", "調整列": "[]"}) == pd.Timestamp("2026-12-18 09:50:00") + pd.Timedelta(days=A.EVENT_MUTE_DAYS)   # 舊紀錄沒有事件日期
             m = C.manual_events(pd.Timestamp("2026-12-21"), pd.Timestamp("2026-12-27"), NAMES)
             assert len(m) == 1 and m.iloc[0]["類型"] == "人工事件" and "換股（台積電、巨大）" in m.iloc[0]["事件"]
             assert C.manual_events(pd.Timestamp("2026-12-28"), pd.Timestamp("2027-01-03"), NAMES).empty
@@ -181,9 +182,13 @@ def test_event_decision_goes_to_calendar_and_mutes_only_temporarily():
             S.decide({"kind": "關鍵字", "key": "換股", "decision": "事件", "date": "2026-12-23", "term": "東元換股", "stocks": ["2330"]})   # 改日期重按：只留新的
             ev = A.load_events()
             assert [(e["日期"], e["事件"], e["話題"]) for e in ev] == [("2026-12-23", "東元換股", "換股")]
-            assert S.undo()["ok"] and A.load_events() == [] and "換股" not in A.Decisions().noise_terms(now)      # 復原：事件列拿掉、該詞回到未決定
+            assert S.undo()["ok"] and A.load_events() == [] and "換股" not in A.Decisions().noise_terms(ev_day)      # 復原：事件列拿掉、該詞回到未決定
+            assert S.decide({"kind": "回補", "key": "颱風來襲", "decision": "事件", "date": "2026-10-22"})["ok"]            # 回補清單的決定記在「關鍵字」類
+            assert ("關鍵字", "颱風來襲") in A.Decisions().latest("關鍵字") and "颱風來襲" not in A.Decisions().noise_terms(now)   # 兩個月前的事件，現在不靜音
+            assert S.batch_noise({"keys": ["前三季", "每股盈餘"]})["n"] == 2 and {"前三季", "每股盈餘"} <= A.Decisions().noise_terms(now + pd.Timedelta(days=400))
+            assert all(A.ROUTINE_RE.search(w) for w in ["前三季EPS", "月營收月減", "永續獎", "財務報告"]) and not any(A.ROUTINE_RE.search(w) for w in ["玻纖布", "電力島", "颱風來襲", "太空AI"])
             S.decide({"kind": "關鍵字", "key": "精品獎", "decision": "雜訊"})
-            assert "精品獎" in A.Decisions().noise_terms(now + pd.Timedelta(days=400)) and A.load_events() == []   # 雜訊仍永久
+            assert "精品獎" in A.Decisions().noise_terms(now + pd.Timedelta(days=400)) and len(A.load_events()) == 1   # 雜訊仍永久、不寫事件檔
         finally:
             S.THEMES_DIR = old
 

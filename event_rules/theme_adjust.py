@@ -16,6 +16,7 @@
 套用範圍：族群日誌重建 (theme_rebuild)、跳空族群彙總 (gap_by_theme)。新聞評分與題材關鍵字不受影響。
 """
 import csv
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -161,8 +162,25 @@ EVENT_MUTE_DAYS = 14                                # 判為「事件」的詞�
 
 
 def event_mute_until(row: dict) -> pd.Timestamp:
-    """「事件」決定的靜音到期時間 (決定時間 + EVENT_MUTE_DAYS)。"""
-    return pd.Timestamp(row["時間"]) + pd.Timedelta(days=EVENT_MUTE_DAYS)
+    """「事件」決定的靜音到期時間：事件日期 + EVENT_MUTE_DAYS (回補舊事件時，不會從按下的那一刻起算而誤靜音到未來)；
+    舊紀錄沒有事件日期的，用決定時間。"""
+    import json
+    base = pd.Timestamp(row["時間"])
+    try:
+        d = next((x[0] for x in json.loads(row.get("調整列") or "[]") if len(x) == 3 and x[2] == "事件"), None)
+        base = pd.Timestamp(d) if d else base
+    except (ValueError, TypeError):
+        pass
+    return base + pd.Timedelta(days=EVENT_MUTE_DAYS)
+
+
+# 例行用語 (財報季、營收公布、得獎、公告套語)：回補時先整批列出讓使用者一次確認為雜訊。只是預篩，仍要使用者按下才生效。
+ROUTINE_RE = re.compile(r"前[一二三四]季|第[一二三四]季|上季|本季|Q[1-4]|季報|年報|半年報|每股|EPS|盈餘|獲利|營收|業績|虧損|轉盈|轉虧|財報|財務|報表|報告書|"
+                        r"年[增減]|月[增減]|季[增減]|看增|看旺|百分|股利|配息|配發|除息|除權|"
+                        r"獎$|大獎|金獎|銀獎|肯定|百大|永續|評鑑|決議|通過|董事會|股東會|公告|說明會|法說|榮獲|殊榮|"
+                        r"同期|淨利|營業利益|本業|雙創|雙減|雙位|首季|上月|月營|自結|收年|利年|增近|賺贏|暢旺|史次|歷史次|第[二三四五]高|"       # 財報/營收套語
+                        r"暴跌|崩跌|血洗|蒸發|領跌|狂噴|急拉|強攻|逃命|保衛戰|年線|季線|填息|降評|零股|"                                     # 行情描述
+                        r"庫藏|減資|股份|一股|比率|餘額|薪酬|異動|事宜|分派|基準|數量|費用|淨值|設立|展延", re.I)                         # 公告套語
 
 
 # ---------------------------------------------------------------- 人工事件 (檢視頁面「新關鍵字」判為事件時寫入 → 事件行事曆)

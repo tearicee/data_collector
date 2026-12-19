@@ -18,6 +18,9 @@
   新關鍵字_歷史.parquet            逐日累積 (同一 asof 重跑會覆寫該日)
   新關鍵字泡泡圖.html              橫軸=熱度倍數、縱軸=連結個股近 3 日平均漲幅、大小=近期篇數、顏色=全新詞/既有題材
 用法：python -m event_rules.keyword_emergence [--asof 2026-12-17] [--no-html]
+      python -m event_rules.keyword_emergence --backfill-from 2026-10-19 [--backfill-to 2026-12-16]
+          回補：逐個交易日重跑偵測，連到 ≥2 檔的話題存到 新關鍵字_回補.parquet (不動 最新/歷史/泡泡圖)，
+          給檢視頁面的「新關鍵字回補」清單用 (使用者 2026-12-19：補建過去兩個月的題材關鍵字、雜訊清單與事件紀錄)
 """
 import argparse
 import glob
@@ -356,12 +359,41 @@ def write_html(out: pd.DataFrame, asof: pd.Timestamp, path: Path) -> None:
     path.write_text(page, encoding="utf-8")
 
 
+def backfill(start: pd.Timestamp, end: pd.Timestamp, out_dir: Path) -> int:
+    """逐個有行情的交易日重跑 detect (當天 23:59 的視角)，累積到 新關鍵字_回補.parquet；同一 asof 重跑會覆寫該日。"""
+    days = sorted({pd.Timestamp(f[-18:-8]) for f in glob.glob(PRICE_GLOB)})
+    days = [d for d in days if start.normalize() <= d <= end.normalize()]
+    names, frames = load_names(), []
+    for d in days:
+        asof = d + pd.Timedelta(hours=23, minutes=59)
+        out = detect(load_news(asof), asof, names)
+        out = out[out["連結個股"].str.count(",") >= PLOT_MIN_STOCKS - 1] if len(out) else out
+        if len(out):
+            frames.append(add_prices(out, asof, names))
+        print(f"{d:%Y-%m-%d}：連到 ≥{PLOT_MIN_STOCKS} 檔的話題 {len(out)} 個", flush=True)
+    if not frames:
+        print("回補區間內沒有話題")
+        return 0
+    new = pd.concat(frames, ignore_index=True)
+    path = out_dir / "新關鍵字_回補.parquet"
+    old = pd.read_parquet(path) if path.exists() else pd.DataFrame()
+    if len(old):
+        old = old[~old["asof"].isin(new["asof"].unique())]
+    pd.concat([old, new], ignore_index=True).sort_values("asof").to_parquet(path, index=False)
+    print(f"回補 {len(days)} 個交易日 → {new['話題'].nunique()} 個不重複話題，存到 {path}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--asof", help="假裝在這個時間 (回測用)，預設現在")
     ap.add_argument("--no-html", action="store_true")
     ap.add_argument("--out", default=str(OUT_DIR))
+    ap.add_argument("--backfill-from", help="回補起日 (含)")
+    ap.add_argument("--backfill-to", help="回補迄日 (含)，預設昨天")
     a = ap.parse_args()
+    if a.backfill_from:
+        return backfill(pd.Timestamp(a.backfill_from), pd.Timestamp(a.backfill_to) if a.backfill_to else pd.Timestamp.now().normalize() - pd.Timedelta(days=1), Path(a.out))
     asof = pd.Timestamp(a.asof) if a.asof else pd.Timestamp.now()
     if a.asof and len(a.asof) <= 10:
         asof += pd.Timedelta(hours=23, minutes=59)
