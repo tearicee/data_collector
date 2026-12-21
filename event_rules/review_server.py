@@ -21,7 +21,7 @@ themes/人工/未歸類_建議.csv 的建議族群，可一鍵照建議歸類。
              判為雜訊的詞，之後的新關鍵字偵測永久不再列出
 
   新關鍵字回補 themes/新關鍵字_回補.parquet (keyword_emergence --backfill-from 產生的過去兩個月話題) → 操作同新關鍵字，決定也記在同一類
-             可依週篩選；財報、營收、得獎這類例行用語 (theme_adjust.ROUTINE_RE) 先集中成一張卡，勾選後一次標為雜訊
+             可依週篩選；財報、營收、得獎這類例行用語 (theme_adjust.ROUTINE_RE) 先集中成一張卡，勾選後可一次標為雜訊、一次標為事件，或移出預篩逐張處理
 另外 http://localhost:8765/link 顯示族群前向連結 (event_link：升溫族群 × 未來兩週事件)。
 
 候選成員卡片會顯示 themes/人工/候選成員_建議.csv 的判斷 (建議、信心、理由、依據)；勾「只看略過／待觀察的」可回頭重新決定。
@@ -269,15 +269,21 @@ def decide(body: dict) -> dict:
     return {"ok": True, "written": len(written)}
 
 
-def batch_noise(body: dict) -> dict:
-    """回補清單的例行用語預篩：勾選的詞一次標為雜訊 (每個詞各記一列，可逐筆復原)。"""
-    keys = [str(k) for k in body.get("keys", []) if str(k).strip()][:500]
-    if not keys:
+def batch(body: dict) -> dict:
+    """回補清單的例行用語預篩：勾選的詞一次標為雜訊或事件 (每個詞各記一列，可逐筆復原)。
+    事件：日期用各自最後浮現那天、個股用當時連結的個股，和逐張按「事件」寫的內容相同。"""
+    decision = str(body.get("decision", "雜訊"))
+    items = [it for it in body.get("items", []) if isinstance(it, dict) and str(it.get("key", "")).strip()][:500]
+    if decision not in ("雜訊", "事件") or not items:
         return {"ok": False, "error": "沒有勾選"}
-    dec = Decisions()
-    for k in keys:
-        dec.add("關鍵字", k, "雜訊", "", "預篩批次")
-    return {"ok": True, "n": len(keys)}
+    n = 0
+    for it in items:
+        if decision == "事件":
+            n += bool(decide({"kind": "回補", "key": str(it["key"]), "decision": "事件", "date": str(it.get("date", "")), "stocks": it.get("stocks", [])}).get("ok"))
+        else:
+            Decisions().add("關鍵字", str(it["key"]), "雜訊", "", "預篩批次")
+            n += 1
+    return {"ok": True, "n": n}
 
 
 def link_page() -> str:
@@ -344,43 +350,27 @@ let S = null, cur = '候選';
 const $ = id => document.getElementById(id), E = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
 const HINT = {'候選': '系統發現這檔多次跟著該族群一起走強、新聞也一起出現。確定屬於就按「加入」。', '瘦身': '這些成員幾乎沒有跟著族群走強過，留著會稀釋族群訊號。不相關就「移除」。',
   '未歸類': '沒有任何題材的強勢股。點建議的族群，或自己選／輸入新族群名稱；看不出來就「待觀察」，之後又走強會再出現。', '關鍵字': '是可延伸的題材就勾選個股並建立／加入題材（詞擷取得不好可以直接改，個股可以自己加）；單一事件按「事件」（寫進事件行事曆，日期可改成事件實際的日子，勾選的個股一併記錄；這個詞 14 天後再暴增會重新出現）；得獎、展覽、例行用語按「雜訊」（之後不再出現）。'};
-HINT['回補'] = '過去兩個月浮現過的話題，操作同「新關鍵字」，可依週篩選。財報、營收、得獎這類例行用語先集中在最上面一張卡：取消勾選不是雜訊的，其餘一次標為雜訊。事件日期預設是最後一次浮現那天。';
+HINT['回補'] = '過去兩個月浮現過的話題，操作同「新關鍵字」，可依週篩選。財報、營收、得獎這類例行用語先集中在最上面一張卡：勾選後可一次標為雜訊、一次標為事件（日期用各自最後浮現那天），或移出預篩逐張處理。';
+// 預篩卡：勾選狀態與「移出預篩」都記在瀏覽器 (重新整理不會被重新勾起來)；三個動作都只作用在勾選的詞
+const LS = k => { try { return new Set(JSON.parse(localStorage.getItem(k) || '[]')); } catch (e) { return new Set(); } }, LSave = (k, s) => localStorage.setItem(k, JSON.stringify([...s]));
+const unticked = LS('rv_unticked'), unbatched = LS('rv_unbatched');
 function batchCard(rt) {
-  const c = E('div', 'card'); c.append(E('h3', '', '例行用語預篩（' + rt.length + ' 個）'), E('div', 'meta', '財報、營收、得獎、公告這類用語。取消勾選不是雜訊的，其餘一次標為雜訊（之後不再出現）；滑鼠停在詞上可看標題例。'));
+  const c = E('div', 'card'); c.append(E('h3', '', '例行用語預篩（' + rt.length + ' 個）'), E('div', 'meta', '財報、營收、得獎、公告這類用語。勾選要一起處理的詞，再按下面其中一個動作；沒勾的留在這張卡，可以換一批再處理。滑鼠停在詞上可看標題例。'));
   const box = E('div', 'ev'), cks = [];
-  for (const it of rt) { const l = E('label', 'ck'), k = E('input'); k.type = 'checkbox'; k.checked = true; k.value = it.key; cks.push(k); l.title = it.ex || ''; l.append(k, it.key); box.append(l); }
-  const a = E('div', 'act'), b = E('button', 'n', '勾選的全部標為雜訊');
-  b.onclick = async () => { const keys = cks.filter(k => k.checked).map(k => k.value); if (!keys.length) { toast('沒有勾選'); return; }
-    const r = await api('/api/batch_noise', {keys}); toast(r.ok ? '已標為雜訊 ' + r.n + ' 個' : (r.error || '失敗')); await load(); };
-  a.append(b); c.append(box, a); return c;
-}
-function toast(t) { const m = $('msg'); m.textContent = t; m.style.display = 'block'; clearTimeout(toast.t); toast.t = setTimeout(() => m.style.display = 'none', 2200); }
-async function api(path, body) { const r = await fetch(path, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {}); return r.json(); }
-async function load() { S = await api('/api/state'); render(); }
-async function act(kind, key, decision, extra) { const r = await api('/api/decide', Object.assign({kind, key, decision}, extra || {})); if (!r.ok) { toast(r.error || '失敗'); return; } toast(decision + (decision === '事件' ? '（已寫入事件行事曆）' : (r.written ? '（已寫入調整檔 ' + r.written + ' 列）' : ''))); await load(); }
-function bars() {
-  const b = $('bars'); b.replaceChildren(); let d = 0, t = 0;
-  for (const k of Object.keys(S.progress)) { const p = S.progress[k]; d += p.done; t += p.total;
-    const x = E('div', 'bar' + (k === cur ? ' on' : '')); const h = E('b'); h.append(p.label, E('span', '', p.done + ' / ' + p.total)); x.append(h);
-    const tr = E('div', 'track'), f = E('div', 'fill'); f.style.width = (p.total ? p.done / p.total * 100 : 0) + '%'; tr.append(f); x.append(tr);
-    x.onclick = () => { cur = k; render(); }; b.append(x); }
-  const a = E('div', 'bar all'); const h = E('b'); h.append('整體進度', E('span', '', d + ' / ' + t + '（' + (t ? Math.round(d / t * 100) : 100) + '%）')); a.append(h);
-  const tr = E('div', 'track'), f = E('div', 'fill'); f.style.width = (t ? d / t * 100 : 100) + '%'; tr.append(f); a.append(tr); a.style.cursor = 'default'; b.prepend(a);
-}
-function ev(card, label, text) { if (!text) return; const d = E('div', 'ev'); d.append(E('b', '', label + '　'), text); card.append(d); }
-const STROKE = new Intl.Collator('zh-Hant-u-co-stroke');
-function famSorted() { if (!famSorted.c) famSorted.c = S.families.slice().sort((a, b) => { const x = /^[\x00-\x7f]/.test(a), y = /^[\x00-\x7f]/.test(b); return x !== y ? (x ? -1 : 1) : STROKE.compare(a, b); }); return famSorted.c; }
-// 族群下拉選單：英數開頭在前，其餘依筆畫數排序；最後一項可輸入新族群名稱。回傳的物件有 .value
-function themeInput(val) {
-  const w = E('span', 'tsel'), s = E('select'), i = E('input'); i.type = 'text'; i.placeholder = '新族群名稱'; i.style.width = '130px';
-  const o0 = E('option', '', '選族群（依筆畫）…'); o0.value = ''; s.append(o0);
-  for (const f of famSorted()) { const o = E('option', '', f); o.value = f; s.append(o); }
-  const on = E('option', '', '＋ 新族群…'); on.value = '__new__'; s.append(on);
-  const sync = () => { i.style.display = s.value === '__new__' ? '' : 'none'; };
-  if (val && S.families.includes(val)) s.value = val; else if (val) { s.value = '__new__'; i.value = val; }
-  s.onchange = () => { sync(); if (s.value === '__new__') i.focus(); }; sync(); w.append(s, i);
-  Object.defineProperty(w, 'value', {get: () => s.value === '__new__' ? i.value.trim() : s.value});
-  return w;
+  for (const it of rt) { const l = E('label', 'ck'), k = E('input'); k.type = 'checkbox'; k.checked = !unticked.has(it.key); k.value = it.key; cks.push(k);
+    k.onchange = () => { k.checked ? unticked.delete(it.key) : unticked.add(it.key); LSave('rv_unticked', unticked); n.textContent = '已勾 ' + cks.filter(x => x.checked).length + ' 個'; };
+    l.title = it.ex || ''; l.append(k, it.key); box.append(l); }
+  const a = E('div', 'act'), n = E('span', 'meta', '已勾 ' + cks.filter(x => x.checked).length + ' 個');
+  const all = v => { for (const k of cks) { k.checked = v; v ? unticked.delete(k.value) : unticked.add(k.value); } LSave('rv_unticked', unticked); n.textContent = '已勾 ' + (v ? cks.length : 0) + ' 個'; };
+  const B = (t, cls, fn) => { const b = E('button', cls, t); b.onclick = fn; a.append(b); return b; };
+  const picked = () => { const ks = new Set(cks.filter(k => k.checked).map(k => k.value)); if (!ks.size) toast('沒有勾選'); return rt.filter(it => ks.has(it.key)); };
+  const send = async (decision) => { const its = picked(); if (!its.length) return;
+    const r = await api('/api/batch', {decision, items: its.map(it => ({key: it.key, date: it.date, stocks: it.stocks.map(s => s.code)}))});
+    toast(r.ok ? '已標為' + decision + ' ' + r.n + ' 個' : (r.error || '失敗')); await load(); };
+  B('全選', 's', () => all(true)); B('全不選', 's', () => all(false)); a.append(n);
+  B('勾選的標為雜訊', 'n', () => send('雜訊')); B('勾選的標為事件', '', () => send('事件'));
+  B('勾選的移出預篩（逐張看）', '', () => { const its = picked(); if (!its.length) return; for (const it of its) unbatched.add(it.key); LSave('rv_unbatched', unbatched); render(); });
+  c.append(box, a); return c;
 }
 function card(kind, it) {
   const c = E('div', 'card' + (it.done ? ' done' : '')); const h = E('h3');
@@ -426,7 +416,7 @@ function render() {
     wk.replaceChildren(); const o0 = E('option', '', '全部週'); o0.value = ''; wk.append(o0);
     for (const w of Object.keys(left).sort()) { const o = E('option', '', w.slice(5).replace('-', '/') + ' 那週（' + left[w][0] + ' / ' + left[w][1] + '）'); o.value = w; wk.append(o); }
     wk.value = left[sel] ? sel : ''; if (wk.value) items = items.filter(it => it.week === wk.value);
-    if (!$('showRoutine').checked && !skip) { const rt = items.filter(it => it.routine && !it.done); items = items.filter(it => !(it.routine && !it.done)); if (rt.length) L.append(batchCard(rt)); } }
+    if (!$('showRoutine').checked && !skip) { const inB = it => it.routine && !it.done && !unbatched.has(it.key); const rt = items.filter(inB); items = items.filter(it => !inB(it)); if (rt.length) L.append(batchCard(rt)); } }
   if (!items.length && !L.children.length) L.append(E('div', 'empty', S.sections[cur].length ? '這一項都處理完了 🎉' : '目前沒有待處理的項目'));
   for (const it of items.slice(0, 60)) L.append(card(cur, it));
   if (items.length > 60) L.append(E('div', 'empty', '還有 ' + (items.length - 60) + ' 筆，處理完上面的會自動補上'));
@@ -480,8 +470,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "格式錯誤"}, 400)
         if self.path == "/api/decide":
             return self._json(decide(body))
-        if self.path == "/api/batch_noise":
-            return self._json(batch_noise(body))
+        if self.path == "/api/batch":
+            return self._json(batch(body))
         if self.path == "/api/undo":
             return self._json(undo())
         self._send(404, b"not found", "text/plain")

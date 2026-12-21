@@ -185,10 +185,13 @@ def test_event_decision_goes_to_calendar_and_mutes_only_temporarily():
             assert S.undo()["ok"] and A.load_events() == [] and "換股" not in A.Decisions().noise_terms(ev_day)      # 復原：事件列拿掉、該詞回到未決定
             assert S.decide({"kind": "回補", "key": "颱風來襲", "decision": "事件", "date": "2026-10-22"})["ok"]            # 回補清單的決定記在「關鍵字」類
             assert ("關鍵字", "颱風來襲") in A.Decisions().latest("關鍵字") and "颱風來襲" not in A.Decisions().noise_terms(now)   # 兩個月前的事件，現在不靜音
-            assert S.batch_noise({"keys": ["前三季", "每股盈餘"]})["n"] == 2 and {"前三季", "每股盈餘"} <= A.Decisions().noise_terms(now + pd.Timedelta(days=400))
+            assert S.batch({"decision": "雜訊", "items": [{"key": "前三季"}, {"key": "每股盈餘"}]})["n"] == 2 and {"前三季", "每股盈餘"} <= A.Decisions().noise_terms(now + pd.Timedelta(days=400))
+            assert S.batch({"decision": "事件", "items": [{"key": "庫藏股", "date": "2026-11-23", "stocks": ["2330"]}, {"key": "降評", "date": "2026-11-09", "stocks": []}]})["n"] == 2
+            assert {(e["日期"], e["事件"], e["個股"]) for e in A.load_events()} >= {("2026-11-23", "庫藏股", "2330"), ("2026-11-09", "降評", "")}
+            assert not S.batch({"decision": "題材", "items": [{"key": "x"}]})["ok"] and not S.batch({"decision": "雜訊", "items": []})["ok"]
             assert all(A.ROUTINE_RE.search(w) for w in ["前三季EPS", "月營收月減", "永續獎", "財務報告"]) and not any(A.ROUTINE_RE.search(w) for w in ["玻纖布", "電力島", "颱風來襲", "太空AI"])
             S.decide({"kind": "關鍵字", "key": "精品獎", "decision": "雜訊"})
-            assert "精品獎" in A.Decisions().noise_terms(now + pd.Timedelta(days=400)) and len(A.load_events()) == 1   # 雜訊仍永久、不寫事件檔
+            assert "精品獎" in A.Decisions().noise_terms(now + pd.Timedelta(days=400)) and len(A.load_events()) == 3   # 雜訊仍永久、不寫事件檔
         finally:
             S.THEMES_DIR = old
 
