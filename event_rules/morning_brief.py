@@ -136,7 +136,8 @@ def today_section(now: pd.Timestamp) -> list:
             names = "、".join(f"{x.名稱}{'(' + x.目的 + ')' if x.目的 else ''}" for x in top.itertuples(index=False))
             lines.append(f"· {kind} {len(g)} 家｜{names}{'…' if len(g) > len(top) else ''}")
     if len(ne):
-        lines += [f"· {s}" for s in today_sentences(ne.loc[ne["類型"] != "高頻數據", "事件"].tolist())]
+        lines += [f"· {_clip(s, SENT_LEN)}" for s in ne.loc[ne["類型"] == "人工事件", "事件"].tolist()]      # 檢視頁面判為「事件」的詞：使用者確認過，不經排程詞篩選
+        lines += [f"· {s}" for s in today_sentences(ne.loc[~ne["類型"].isin(["高頻數據", "人工事件"]), "事件"].tolist())]
     return [f"**今日 {lo:%m/%d} 週{C.WD[lo.weekday()]}**"] + lines if lines else []
 
 

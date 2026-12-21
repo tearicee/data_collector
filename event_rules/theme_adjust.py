@@ -16,6 +16,7 @@
 套用範圍：族群日誌重建 (theme_rebuild)、跳空族群彙總 (gap_by_theme)。新聞評分與題材關鍵字不受影響。
 """
 import csv
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -150,9 +151,75 @@ class Decisions:
         self.rows.append(row)
         return row
 
-    def noise_terms(self) -> set:
-        """新關鍵字被判為「雜訊」或「事件」的詞 → 之後的偵測不再列出。"""
-        return {k[1] for k, r in self.latest("關鍵字").items() if r["決定"] in ("雜訊", "事件")}
+    def noise_terms(self, asof=None) -> set:
+        """新關鍵字偵測不列出的詞：判為「雜訊」的永久不列；判為「事件」的只靜音 EVENT_MUTE_DAYS 天
+        (同一個詞日後再有新事件要能重新浮現；事件本身已寫進人工事件檔 → 事件行事曆)。"""
+        asof = pd.Timestamp(asof) if asof is not None else pd.Timestamp.now()
+        return {k[1] for k, r in self.latest("關鍵字").items() if r["決定"] == "雜訊" or (r["決定"] == "事件" and asof < event_mute_until(r))}
+
+
+EVENT_MUTE_DAYS = 14                                # 判為「事件」的詞靜音幾天 (偵測看近 3 天對前 90 天，事件熱度通常一週內退掉)
+
+
+def event_mute_until(row: dict) -> pd.Timestamp:
+    """「事件」決定的靜音到期時間：事件日期 + EVENT_MUTE_DAYS (回補舊事件時，不會從按下的那一刻起算而誤靜音到未來)；
+    舊紀錄沒有事件日期的，用決定時間。"""
+    import json
+    base = pd.Timestamp(row["時間"])
+    try:
+        d = next((x[0] for x in json.loads(row.get("調整列") or "[]") if len(x) == 3 and x[2] == "事件"), None)
+        base = pd.Timestamp(d) if d else base
+    except (ValueError, TypeError):
+        pass
+    return base + pd.Timedelta(days=EVENT_MUTE_DAYS)
+
+
+# 例行用語 (財報季、營收公布、得獎、公告套語)：回補時先整批列出讓使用者一次確認為雜訊。只是預篩，仍要使用者按下才生效。
+ROUTINE_RE = re.compile(r"前[一二三四]季|第[一二三四]季|上季|本季|Q[1-4]|季報|年報|半年報|每股|EPS|盈餘|獲利|營收|業績|虧損|轉盈|轉虧|財報|財務|報表|報告書|"
+                        r"年[增減]|月[增減]|季[增減]|看增|看旺|百分|股利|配息|配發|除息|除權|"
+                        r"獎$|大獎|金獎|銀獎|肯定|百大|永續|評鑑|決議|通過|董事會|股東會|公告|說明會|法說|榮獲|殊榮|"
+                        r"同期|淨利|營業利益|本業|雙創|雙減|雙位|首季|上月|月營|自結|收年|利年|增近|賺贏|暢旺|史次|歷史次|第[二三四五]高|"       # 財報/營收套語
+                        r"暴跌|崩跌|血洗|蒸發|領跌|狂噴|急拉|強攻|逃命|保衛戰|年線|季線|填息|降評|零股|"                                     # 行情描述
+                        r"庫藏|減資|股份|一股|比率|餘額|薪酬|異動|事宜|分派|基準|數量|費用|淨值|設立|展延", re.I)                         # 公告套語
+
+
+# ---------------------------------------------------------------- 人工事件 (檢視頁面「新關鍵字」判為事件時寫入 → 事件行事曆)
+EVENT_PATH = Path("/mnt/d/mops/news/themes/人工/人工事件.csv")
+EVENT_HEADER = ["日期", "事件", "個股", "標題例", "話題", "時間"]
+
+
+def load_events(path: Path = EVENT_PATH) -> list:
+    """人工事件列 (dict)。event_calendar 會把落在視窗內的併進事件日曆與晨報的「今日」。"""
+    if not path.exists():
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        return [r for r in csv.DictReader(f) if (r.get("日期") or "").strip() and (r.get("事件") or "").strip()]
+
+
+def append_event(date: str, term: str, stocks=(), example: str = "", topic: str = "", path: Path = EVENT_PATH) -> bool:
+    """同一 (日期, 話題) 只留一列：重按「事件」(改日期以外的內容) 會覆寫。"""
+    topic = topic or term
+    rows = [r for r in load_events(path) if not (r["日期"] == date and (r.get("話題") or r["事件"]) == topic)]
+    rows.append({"日期": date, "事件": term, "個股": ",".join(stocks), "標題例": example, "話題": topic, "時間": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=EVENT_HEADER)
+        w.writeheader()
+        w.writerows({k: r.get(k, "") for k in EVENT_HEADER} for r in rows)
+    return True
+
+
+def remove_event(date: str, topic: str, path: Path = EVENT_PATH) -> bool:
+    """復原用：拿掉 (日期, 話題) 那一列。"""
+    rows = load_events(path)
+    keep = [r for r in rows if not (r["日期"] == date and (r.get("話題") or r["事件"]) == topic)]
+    if len(keep) == len(rows):
+        return False
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=EVENT_HEADER)
+        w.writeheader()
+        w.writerows({k: r.get(k, "") for k in EVENT_HEADER} for r in keep)
+    return True
 
 
 # ---------------------------------------------------------------- 補充關鍵字 (檢視頁面「新關鍵字」判為題材時寫入)

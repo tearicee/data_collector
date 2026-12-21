@@ -9,9 +9,11 @@
   1. 重訊：法人說明會 (召開日期)、股東臨時會/股東常會 (開會日期)、新股/增資股上市櫃買賣日、公開收購最後日、減資換發 → 公司事件
   2. 新聞 (近 10 天)：句子裡同時有「未來一周的日期」與事件詞 (財報/法說/央行/選舉/關稅/結算/指數調整/展會/判決…) → 國際與政策事件；
      週日工商「本周國內外財經焦點」、經濟日報「五件財經大事」這類彙整文平常被評分剔除，在這裡是最好的日曆來源。
+  4. 人工事件：族群人工檢視頁面「新關鍵字」判為「事件」的詞 (themes/人工/人工事件.csv：日期、詞、個股、標題例) → 類型「人工事件」，排在當天最前面
   3. 預期：同一視窗的新聞句子裡帶 預期/預估/共識/可望/看好/料/目標 的句子，對到事件或個股 → 存成資料 (第二層)，
      之後第三層拿實際結果對它。
 
+另接一則「族群前向連結」(event_rules/event_link.py)：升溫族群 × 視窗起兩週的公司事件與人工事件。
 輸出：D:/mops/news/calendar/事件日曆_YYYY-MM-DD.parquet (起算日)、預期_YYYY-MM.parquet (累積，鍵 = 來源連結+句子前 40 字)
       Discord 一則 (經 push_discord.guarded_send，key = calendar-<起算日>)
 用法：python -m event_rules.event_calendar                 # 週六 21:00 cron：下週一到下週日
@@ -127,6 +129,27 @@ def news_events(asof: pd.Timestamp, lo: pd.Timestamp, hi: pd.Timestamp) -> pd.Da
     return df.sort_values(["日期", "彙整文", "有個股", "發布時間"], ascending=[True, False, False, False]).reset_index(drop=True)
 
 
+def manual_events(lo: pd.Timestamp, hi: pd.Timestamp, names: dict) -> pd.DataFrame:
+    """檢視頁面判為「事件」的新關鍵字 (theme_adjust.load_events)，欄位對齊 news_events。"""
+    from event_rules.theme_adjust import load_events
+    rows = []
+    for r in load_events():
+        try:
+            dt = pd.Timestamp(r["日期"]).normalize()
+        except (ValueError, TypeError):
+            continue
+        if not (lo <= dt <= hi):
+            continue
+        codes = [c for c in (r.get("個股") or "").split(",") if c]
+        who = "、".join(names.get(c, c) for c in codes[:6]) + ("…" if len(codes) > 6 else "")
+        ex = (r.get("標題例") or "").split(" | ")[0].strip()
+        text = r["事件"].strip() + (f"（{who}）" if who else "") + (f"：{ex}" if ex else "")
+        rows.append({"日期": dt, "事件": text[:200], "類型": "人工事件", "個股": ",".join(codes), "來源": "人工檢視",
+                     "發布時間": pd.Timestamp(r.get("時間") or dt), "連結": "", "彙整文": False, "預期": False, "數字": "",
+                     "鍵": r["事件"].strip()[:22], "有個股": bool(codes)})
+    return pd.DataFrame(rows)
+
+
 def mops_events(asof: pd.Timestamp, lo: pd.Timestamp, hi: pd.Timestamp, heat: dict, names: dict) -> pd.DataFrame:
     mi = _read(MOPS, asof - pd.Timedelta(days=45), asof, "發布時間")
     if mi.empty:
@@ -172,6 +195,9 @@ def build(asof: pd.Timestamp, start: pd.Timestamp, days: int = 7) -> tuple:
     lo, hi = start.normalize(), start.normalize() + pd.Timedelta(days=days - 1)
     heat, names = _heat(asof), TN.CODE_NAMES
     ne, me = news_events(asof, lo, hi), mops_events(asof, lo, hi, heat, names)
+    man = manual_events(lo, hi, names)
+    if len(man):                                     # 人工事件排在同一天的最前面
+        ne = pd.concat([man, ne]).sort_values("日期", kind="stable").reset_index(drop=True) if len(ne) else man
     exp = ne[ne["預期"]].copy() if len(ne) else pd.DataFrame()
     return ne, me, exp, lo, hi
 
@@ -229,12 +255,23 @@ def main() -> int:
     start = pd.Timestamp(a.start) if a.start else (asof.normalize() + pd.Timedelta(days=(7 - asof.weekday()) % 7 or 7))
     ne, me, exp, lo, hi = build(asof, start)
     msg = fmt(ne, me, lo, hi, asof)
+    try:                                             # 族群前向連結 (event_link)：升溫族群 × 視窗內的公司事件與人工事件，接在日曆後面
+        from event_rules import event_link as L
+        link = L.build(asof, start=lo, days=14)
+        ltxt = L.fmt(link)
+    except Exception as e:  # noqa: BLE001
+        link, ltxt = None, f"**族群前向連結**：失敗 ({type(e).__name__}: {str(e)[:80]})"
     print(msg)
+    print("\n" + ltxt if ltxt else "")
     print(f"\n[新聞事件 {len(ne)} (高頻 {int((ne['類型'] == '高頻數據').sum()) if len(ne) else 0})、公司事件 {len(me)}、預期句 {len(exp)}]")
     if not a.dry:
         save(ne, me, exp, lo, asof)
         from event_rules import push_discord as P
-        P.guarded_send([{"key": f"calendar-{lo:%Y-%m-%d}", "time": pd.Timestamp.now(), "score": 10.0, "text": msg}])
+        items = [{"key": f"calendar-{lo:%Y-%m-%d}", "time": pd.Timestamp.now(), "score": 10.0, "text": msg}]
+        if link is not None and ltxt:
+            L.save(link, asof)
+            items.append({"key": f"calendar-link-{lo:%Y-%m-%d}", "time": pd.Timestamp.now(), "score": 10.0, "text": ltxt})
+        P.guarded_send(items)
     return 0
 
 
