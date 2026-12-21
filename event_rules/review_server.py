@@ -372,6 +372,34 @@ function batchCard(rt) {
   B('勾選的移出預篩（逐張看）', '', () => { const its = picked(); if (!its.length) return; for (const it of its) unbatched.add(it.key); LSave('rv_unbatched', unbatched); render(); });
   c.append(box, a); return c;
 }
+function toast(t) { const m = $('msg'); m.textContent = t; m.style.display = 'block'; clearTimeout(toast.t); toast.t = setTimeout(() => m.style.display = 'none', 2200); }
+async function api(path, body) { const r = await fetch(path, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {}); return r.json(); }
+async function load() { S = await api('/api/state'); render(); }
+async function act(kind, key, decision, extra) { const r = await api('/api/decide', Object.assign({kind, key, decision}, extra || {})); if (!r.ok) { toast(r.error || '失敗'); return; } toast(decision + (decision === '事件' ? '（已寫入事件行事曆）' : (r.written ? '（已寫入調整檔 ' + r.written + ' 列）' : ''))); await load(); }
+function bars() {
+  const b = $('bars'); b.replaceChildren(); let d = 0, t = 0;
+  for (const k of Object.keys(S.progress)) { const p = S.progress[k]; d += p.done; t += p.total;
+    const x = E('div', 'bar' + (k === cur ? ' on' : '')); const h = E('b'); h.append(p.label, E('span', '', p.done + ' / ' + p.total)); x.append(h);
+    const tr = E('div', 'track'), f = E('div', 'fill'); f.style.width = (p.total ? p.done / p.total * 100 : 0) + '%'; tr.append(f); x.append(tr);
+    x.onclick = () => { cur = k; render(); }; b.append(x); }
+  const a = E('div', 'bar all'); const h = E('b'); h.append('整體進度', E('span', '', d + ' / ' + t + '（' + (t ? Math.round(d / t * 100) : 100) + '%）')); a.append(h);
+  const tr = E('div', 'track'), f = E('div', 'fill'); f.style.width = (t ? d / t * 100 : 100) + '%'; tr.append(f); a.append(tr); a.style.cursor = 'default'; b.prepend(a);
+}
+function ev(card, label, text) { if (!text) return; const d = E('div', 'ev'); d.append(E('b', '', label + '　'), text); card.append(d); }
+const STROKE = new Intl.Collator('zh-Hant-u-co-stroke');
+function famSorted() { if (!famSorted.c) famSorted.c = S.families.slice().sort((a, b) => { const x = /^[\x00-\x7f]/.test(a), y = /^[\x00-\x7f]/.test(b); return x !== y ? (x ? -1 : 1) : STROKE.compare(a, b); }); return famSorted.c; }
+// 族群下拉選單：英數開頭在前，其餘依筆畫數排序；最後一項可輸入新族群名稱。回傳的物件有 .value
+function themeInput(val) {
+  const w = E('span', 'tsel'), s = E('select'), i = E('input'); i.type = 'text'; i.placeholder = '新族群名稱'; i.style.width = '130px';
+  const o0 = E('option', '', '選族群（依筆畫）…'); o0.value = ''; s.append(o0);
+  for (const f of famSorted()) { const o = E('option', '', f); o.value = f; s.append(o); }
+  const on = E('option', '', '＋ 新族群…'); on.value = '__new__'; s.append(on);
+  const sync = () => { i.style.display = s.value === '__new__' ? '' : 'none'; };
+  if (val && S.families.includes(val)) s.value = val; else if (val) { s.value = '__new__'; i.value = val; }
+  s.onchange = () => { sync(); if (s.value === '__new__') i.focus(); }; sync(); w.append(s, i);
+  Object.defineProperty(w, 'value', {get: () => s.value === '__new__' ? i.value.trim() : s.value});
+  return w;
+}
 function card(kind, it) {
   const c = E('div', 'card' + (it.done ? ' done' : '')); const h = E('h3');
   if (kind === '關鍵字' || kind === '回補') h.textContent = it.key; else { h.textContent = it.name + ' ' + it.code; if (kind !== '未歸類') h.append(E('small', '', (kind === '候選' ? '→ ' : '在 ') + it.theme)); if (it.ind) h.append(E('small', '', it.ind)); }
