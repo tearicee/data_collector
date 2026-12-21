@@ -18,6 +18,8 @@ themes/人工/未歸類_建議.csv 的建議族群，可一鍵照建議歸類。
              確認的詞寫進 themes/人工/題材關鍵字_補充.csv，之後斷詞與題材判斷都會用到
              判為事件：寫進 themes/人工/人工事件.csv (日期、詞、勾選的個股、標題例) → 事件行事曆與晨報「今日」會列出；
                        這個詞只靜音 14 天，之後再暴增 (新的事件) 會重新出現在清單
+             判為備查：不是雜訊、留著紀錄，但現階段用不上 (轉虧、減資、庫藏股、降評這類)；不進行事曆、平常不再列出，
+                       只有再次浮現時連結個股有 ≥2 檔在近 5 日上榜族群、且離上次決定已過 14 天，才會回到清單 (卡片標「備查詞再現」)
              判為雜訊的詞，之後的新關鍵字偵測永久不再列出
 
   新關鍵字回補 themes/新關鍵字_回補.parquet (keyword_emergence --backfill-from 產生的過去兩個月話題) → 操作同新關鍵字，決定也記在同一類
@@ -41,7 +43,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from event_rules import company_profile  # noqa: E402
 from event_rules import rules as R  # noqa: E402
-from event_rules.theme_adjust import (ROUTINE_RE, Adjustments, Decisions, append_adjust, append_event, append_keyword, event_mute_until,  # noqa: E402
+from event_rules.theme_adjust import (ROUTINE_RE, Adjustments, Decisions, append_adjust, append_event, append_keyword, event_mute_until, EVENT_MUTE_DAYS,  # noqa: E402
                                        family_of, group_overrides, keyword_origins, remove_adjust, remove_event, remove_keyword)
 
 THEMES_DIR = Path("/mnt/d/mops/news/themes")
@@ -171,7 +173,7 @@ def build_state() -> dict:
             stocks = [{"code": c, "name": names.get(c, c)} for c in r.連結個股.split(",") if c]
             extra = [{"code": c, "name": names.get(c, c)} for c in str(getattr(r, "法說相符未報導", "") or "").split(",") if c.isdigit()]   # 舊資料沒有這欄會是 nan
             items.append({"key": r.話題, "theme": r.對應題材.split("|")[0] if r.對應題材 else r.話題,
-                          "meta": f"{str(r.asof)[:10]}｜{r.類別}{'：' + r.對應題材 if r.對應題材 else ''}｜{r.近期篇數} 篇、{r.熱度倍數} 倍｜個股近 3 日 {r.個股近3日平均漲幅}%",
+                          "meta": ("備查詞再現（連結個股在上榜族群）｜" if getattr(r, "備查再現", False) in (True,) else "") + f"{str(r.asof)[:10]}｜{r.類別}{'：' + r.對應題材 if r.對應題材 else ''}｜{r.近期篇數} 篇、{r.熱度倍數} 倍｜個股近 3 日 {r.個股近3日平均漲幅}%",
                           "alias": r.別名, "detail": r.個股明細, "ex": r.標題例, "stocks": stocks, "extra": extra, "date": str(r.asof)[:10],
                           "done": None if _event_expired(latest.get(("關鍵字", r.話題)), r.asof) else done("關鍵字", r.話題)})
     sections["關鍵字"] = items
@@ -202,8 +204,15 @@ def build_state() -> dict:
 
 
 def _event_expired(row, asof) -> bool:
-    """上次判為「事件」且靜音期已過 → 這次浮現是新的事件，要重新檢視 (不算已處理)。"""
-    return bool(row) and row["決定"] == "事件" and pd.Timestamp(asof) >= event_mute_until(row).normalize()
+    """上次的決定已不適用這次浮現 → 要重新檢視 (不算已處理)：
+    事件：靜音期已過，這次是新的事件；備查：冷卻期已過還出現在清單，代表偵測判定它和上榜族群有關 (apply_shelved 才會放行)。"""
+    if not row:
+        return False
+    if row["決定"] == "事件":
+        return pd.Timestamp(asof) >= event_mute_until(row).normalize()
+    if row["決定"] == "備查":
+        return pd.Timestamp(asof) >= (pd.Timestamp(row["時間"]) + pd.Timedelta(days=EVENT_MUTE_DAYS)).normalize()
+    return False
 
 
 def _topic_example(key: str) -> str:
@@ -227,10 +236,14 @@ def decide(body: dict) -> dict:
     kind, key, decision = str(body.get("kind", "")), str(body.get("key", "")), str(body.get("decision", ""))
     theme = str(body.get("theme", "")).strip()
     kind = "關鍵字" if kind == "回補" else kind      # 回補清單的決定和新關鍵字記在同一類 (雜訊清單、補充關鍵字、人工事件共用)
-    allowed = {"候選": {"加入", "不是", "略過"}, "瘦身": {"保留", "移除"}, "未歸類": {"歸類", "待觀察", "略過"}, "關鍵字": {"題材", "事件", "雜訊"}}
+    allowed = {"候選": {"加入", "不是", "略過"}, "瘦身": {"保留", "移除"}, "未歸類": {"歸類", "待觀察", "略過"}, "關鍵字": {"題材", "事件", "備查", "雜訊"}}
     if kind not in allowed or decision not in allowed[kind] or not key:
         return {"ok": False, "error": "參數不對"}
     rows, note = [], str(body.get("note", ""))[:60]
+    if kind == "關鍵字":                             # 原本判為事件、現在改判 (備查/雜訊/題材/換日期的事件)：先把行事曆上舊的那列拿掉
+        prev = Decisions().latest("關鍵字").get(("關鍵字", key))
+        for d0, t0, a0 in json.loads((prev or {}).get("調整列") or "[]") if prev and prev["決定"] == "事件" else []:
+            remove_event(d0, t0)
     if kind in ("候選", "瘦身"):
         theme, code = key.split("|", 1)
         if decision == "加入":
@@ -254,9 +267,6 @@ def decide(body: dict) -> dict:
             return {"ok": False, "error": "日期格式不對"}
         term = str(body.get("term", "")).strip()[:40] or key
         codes = [str(c) for c in body.get("stocks", []) if str(c).isdigit()]
-        prev = Decisions().latest("關鍵字").get(("關鍵字", key))     # 同一話題改日期重按：先拿掉舊的那列
-        for d0, t0, a0 in json.loads((prev or {}).get("調整列") or "[]") if prev and prev["決定"] == "事件" else []:
-            remove_event(d0, t0)
         append_event(date, term, codes, _topic_example(key), key)
         written.append([date, key, "事件"])
         theme, note = "", f"{date}" + (f" 詞={term}" if term != key else "")
@@ -274,15 +284,14 @@ def batch(body: dict) -> dict:
     事件：日期用各自最後浮現那天、個股用當時連結的個股，和逐張按「事件」寫的內容相同。"""
     decision = str(body.get("decision", "雜訊"))
     items = [it for it in body.get("items", []) if isinstance(it, dict) and str(it.get("key", "")).strip()][:500]
-    if decision not in ("雜訊", "事件") or not items:
+    if decision not in ("雜訊", "事件", "備查") or not items:
         return {"ok": False, "error": "沒有勾選"}
     n = 0
     for it in items:
         if decision == "事件":
             n += bool(decide({"kind": "回補", "key": str(it["key"]), "decision": "事件", "date": str(it.get("date", "")), "stocks": it.get("stocks", [])}).get("ok"))
         else:
-            Decisions().add("關鍵字", str(it["key"]), "雜訊", "", "預篩批次")
-            n += 1
+            n += bool(decide({"kind": "回補", "key": str(it["key"]), "decision": decision, "note": "預篩批次"}).get("ok"))
     return {"ok": True, "n": n}
 
 
@@ -343,14 +352,14 @@ label.ck{display:inline-flex;align-items:center;gap:4px;margin-right:10px;font-s
 </style></head><body><div class="wrap">
 <h1>族群人工檢視 <a href="/bubble" target="_blank" style="font-size:13px;font-weight:400;margin-left:12px;color:var(--acc)">新關鍵字泡泡圖 ↗</a><a href="/link" target="_blank" style="font-size:13px;font-weight:400;margin-left:12px;color:var(--acc)">族群前向連結 ↗</a></h1><p class="sub" id="sub"></p>
 <div class="bars" id="bars"></div>
-<div class="tools"><label><input type="checkbox" id="showDone"> 顯示已處理的</label><label><input type="checkbox" id="onlySkip"> 只看略過／待觀察的（重新決定）</label><select id="week" style="display:none"></select><label id="routineL" style="display:none"><input type="checkbox" id="showRoutine"> 例行用語也逐張看</label><button class="s" id="undo">復原上一步</button><span id="hint"></span></div>
+<div class="tools"><label><input type="checkbox" id="showDone"> 顯示已處理的</label><label><input type="checkbox" id="onlySkip"> <span id="skipL">只看略過／待觀察的（重新決定）</span></label><select id="week" style="display:none"></select><label id="routineL" style="display:none"><input type="checkbox" id="showRoutine"> 例行用語也逐張看</label><button class="s" id="undo">復原上一步</button><span id="hint"></span></div>
 <div id="list"></div></div><div id="msg"></div><datalist id="fams"></datalist><datalist id="stk"></datalist>
 <script>
 let S = null, cur = '候選';
 const $ = id => document.getElementById(id), E = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
 const HINT = {'候選': '系統發現這檔多次跟著該族群一起走強、新聞也一起出現。確定屬於就按「加入」。', '瘦身': '這些成員幾乎沒有跟著族群走強過，留著會稀釋族群訊號。不相關就「移除」。',
-  '未歸類': '沒有任何題材的強勢股。點建議的族群，或自己選／輸入新族群名稱；看不出來就「待觀察」，之後又走強會再出現。', '關鍵字': '是可延伸的題材就勾選個股並建立／加入題材（詞擷取得不好可以直接改，個股可以自己加）；單一事件按「事件」（寫進事件行事曆，日期可改成事件實際的日子，勾選的個股一併記錄；這個詞 14 天後再暴增會重新出現）；得獎、展覽、例行用語按「雜訊」（之後不再出現）。'};
-HINT['回補'] = '過去兩個月浮現過的話題，操作同「新關鍵字」，可依週篩選。財報、營收、得獎這類例行用語先集中在最上面一張卡：勾選後可一次標為雜訊、一次標為事件（日期用各自最後浮現那天），或移出預篩逐張處理。';
+  '未歸類': '沒有任何題材的強勢股。點建議的族群，或自己選／輸入新族群名稱；看不出來就「待觀察」，之後又走強會再出現。', '關鍵字': '是可延伸的題材就勾選個股並建立／加入題材（詞擷取得不好可以直接改，個股可以自己加）；有明確日期的單一事件按「事件」（寫進事件行事曆，日期可改成事件實際的日子，勾選的個股一併記錄；這個詞 14 天後再暴增會重新出現）；不是雜訊但現階段用不上的按「備查」（留紀錄、不進行事曆，之後只有再浮現且和上榜族群有關才會回來）；得獎、展覽、例行用語按「雜訊」（之後不再出現）。'};
+HINT['回補'] = '過去兩個月浮現過的話題，操作同「新關鍵字」，可依週篩選。財報、營收、得獎這類例行用語先集中在最上面一張卡：勾選後可一次標為雜訊、備查或事件（日期用各自最後浮現那天），或移出預篩逐張處理。勾「只看判為事件的」可以把先前的事件改判為備查。';
 // 預篩卡：勾選狀態與「移出預篩」都記在瀏覽器 (重新整理不會被重新勾起來)；三個動作都只作用在勾選的詞
 const LS = k => { try { return new Set(JSON.parse(localStorage.getItem(k) || '[]')); } catch (e) { return new Set(); } }, LSave = (k, s) => localStorage.setItem(k, JSON.stringify([...s]));
 const unticked = LS('rv_unticked'), unbatched = LS('rv_unbatched');
@@ -368,7 +377,7 @@ function batchCard(rt) {
     const r = await api('/api/batch', {decision, items: its.map(it => ({key: it.key, date: it.date, stocks: it.stocks.map(s => s.code)}))});
     toast(r.ok ? '已標為' + decision + ' ' + r.n + ' 個' : (r.error || '失敗')); await load(); };
   B('全選', 's', () => all(true)); B('全不選', 's', () => all(false)); a.append(n);
-  B('勾選的標為雜訊', 'n', () => send('雜訊')); B('勾選的標為事件', '', () => send('事件'));
+  B('勾選的標為雜訊', 'n', () => send('雜訊')); B('勾選的標為備查', '', () => send('備查')); B('勾選的標為事件', '', () => send('事件'));
   B('勾選的移出預篩（逐張看）', '', () => { const its = picked(); if (!its.length) return; for (const it of its) unbatched.add(it.key); LSave('rv_unbatched', unbatched); render(); });
   c.append(box, a); return c;
 }
@@ -429,7 +438,8 @@ function card(kind, it) {
     B('建立／加入題材', 'p', () => act(kind, it.key, '題材', {theme: i.value, term: ti.value, stocks: cks.filter(k => k.checked).map(k => k.value)}));
     const di = E('input'); di.type = 'date'; di.value = it.date || ''; di.title = '事件日期：預設是這個詞浮現那天，可改成事件實際發生／將發生的日子';
     a.append(E('span', 'meta', '事件日期'), di);
-    B('事件', '', () => act(kind, it.key, '事件', {date: di.value, term: ti.value, stocks: cks.filter(k => k.checked).map(k => k.value)})); B('雜訊', 'n', () => act(kind, it.key, '雜訊')); }
+    B('事件', '', () => act(kind, it.key, '事件', {date: di.value, term: ti.value, stocks: cks.filter(k => k.checked).map(k => k.value)}));
+    B('備查', '', () => act(kind, it.key, '備查')).title = '不是雜訊、留著紀錄，但現階段用不上：不進行事曆、平常不再出現；之後再浮現且和上榜族群有關才會回來'; B('雜訊', 'n', () => act(kind, it.key, '雜訊')); }
   c.append(a); return c;
 }
 function render() {
@@ -438,7 +448,8 @@ function render() {
   const sl = $('stk'); if (!sl.children.length) for (const f of S.stocks || []) { const o = E('option'); o.value = f; sl.append(o); }
   bars(); $('hint').textContent = HINT[cur];
   const L = $('list'); L.replaceChildren(); const show = $('showDone').checked, skip = $('onlySkip').checked;
-  let items = S.sections[cur].filter(it => skip ? (it.done && (it.done.decision === '略過' || it.done.decision === '待觀察')) : (show || !it.done));
+  const kw = cur === '關鍵字' || cur === '回補'; $('skipL').textContent = kw ? '只看判為事件的（可改判備查／雜訊）' : '只看略過／待觀察的（重新決定）';
+  let items = S.sections[cur].filter(it => skip ? (it.done && (kw ? it.done.decision === '事件' : (it.done.decision === '略過' || it.done.decision === '待觀察'))) : (show || !it.done));
   const wk = $('week'), back = cur === '回補'; wk.style.display = back ? '' : 'none'; $('routineL').style.display = back ? '' : 'none';
   if (back) { const sel = wk.value, left = {}; for (const it of S.sections[cur]) { left[it.week] = left[it.week] || [0, 0]; left[it.week][1]++; if (it.done) left[it.week][0]++; }
     wk.replaceChildren(); const o0 = E('option', '', '全部週'); o0.value = ''; wk.append(o0);

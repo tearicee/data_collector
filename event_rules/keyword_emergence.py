@@ -15,6 +15,7 @@
 
 輸出 (D:/mops/news/themes/)：
   新關鍵字_最新.csv / .parquet     當次結果 (一個話題一列)
+  (檢視頁面的決定會回頭影響偵測：雜訊永久不列、事件靜音 14 天、備查只有和上榜族群有關時才再列)
   新關鍵字_歷史.parquet            逐日累積 (同一 asof 重跑會覆寫該日)
   新關鍵字泡泡圖.html              橫軸=熱度倍數、縱軸=連結個股近 3 日平均漲幅、大小=近期篇數、顏色=全新詞/既有題材
 用法：python -m event_rules.keyword_emergence [--asof 2026-12-17] [--no-html]
@@ -359,6 +360,22 @@ def write_html(out: pd.DataFrame, asof: pd.Timestamp, path: Path) -> None:
     path.write_text(page, encoding="utf-8")
 
 
+SHELF_HOT_MIN = 2                                  # 備查詞再浮現的條件：連結個股至少幾檔在近 5 日上榜族群的強勢成員裡
+
+
+def apply_shelved(out: pd.DataFrame, asof: pd.Timestamp) -> pd.DataFrame:
+    """檢視頁面判為「備查」的詞：平常不列；這次連結個股有 ≥SHELF_HOT_MIN 檔在近 5 日上榜族群、且已過冷卻期才留下 (欄位 備查再現=True)。
+    要放在 add_prices 之後 (需要「近5日在上榜族群的檔數」)。"""
+    sh = Decisions().shelved_terms()
+    if out.empty:
+        return out
+    is_sh = out["話題"].isin(sh)
+    back = is_sh & (out["近5日在上榜族群的檔數"] >= SHELF_HOT_MIN) & out["話題"].map(lambda t: asof >= sh.get(t, asof))
+    out = out[~is_sh | back].copy()
+    out["備查再現"] = out["話題"].isin(sh)
+    return out
+
+
 def backfill(start: pd.Timestamp, end: pd.Timestamp, out_dir: Path) -> int:
     """逐個有行情的交易日重跑 detect (當天 23:59 的視角)，累積到 新關鍵字_回補.parquet；同一 asof 重跑會覆寫該日。"""
     days = sorted({pd.Timestamp(f[-18:-8]) for f in glob.glob(PRICE_GLOB)})
@@ -369,7 +386,7 @@ def backfill(start: pd.Timestamp, end: pd.Timestamp, out_dir: Path) -> int:
         out = detect(load_news(asof), asof, names)
         out = out[out["連結個股"].str.count(",") >= PLOT_MIN_STOCKS - 1] if len(out) else out
         if len(out):
-            frames.append(add_prices(out, asof, names))
+            frames.append(apply_shelved(add_prices(out, asof, names), asof))
         print(f"{d:%Y-%m-%d}：連到 ≥{PLOT_MIN_STOCKS} 檔的話題 {len(out)} 個", flush=True)
     if not frames:
         print("回補區間內沒有話題")
@@ -405,7 +422,7 @@ def main() -> int:
     if out.empty:
         print(f"{asof:%Y-%m-%d}：沒有達門檻的新關鍵字 (新聞 {len(nw):,} 則)")
         return 0
-    out = add_prices(out, asof, names)
+    out = apply_shelved(add_prices(out, asof, names), asof)
     out.to_parquet(out_dir / "新關鍵字_最新.parquet", index=False)
     out.to_csv(out_dir / "新關鍵字_最新.csv", index=False, encoding="utf-8-sig")
     hist = out_dir / "新關鍵字_歷史.parquet"
