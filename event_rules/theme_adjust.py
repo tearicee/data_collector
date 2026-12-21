@@ -158,6 +158,13 @@ class Decisions:
         return {k[1] for k, r in self.latest("關鍵字").items() if r["決定"] == "雜訊" or (r["決定"] == "事件" and asof < event_mute_until(r))}
 
 
+    def shelved_terms(self) -> dict:
+        """判為「備查」的詞 → 最早可以再浮現的時間 (決定時間 + EVENT_MUTE_DAYS)。
+        備查＝不是雜訊、留著紀錄，但現階段用不上：不進行事曆、平常不再列出；
+        只有再次浮現時和當下上榜的族群有關 (keyword_emergence.apply_shelved)，而且離上次決定已過冷卻期，才會回到檢視清單。"""
+        return {k[1]: pd.Timestamp(r["時間"]) + pd.Timedelta(days=EVENT_MUTE_DAYS) for k, r in self.latest("關鍵字").items() if r["決定"] == "備查"}
+
+
 EVENT_MUTE_DAYS = 14                                # 判為「事件」的詞靜音幾天 (偵測看近 3 天對前 90 天，事件熱度通常一週內退掉)
 
 

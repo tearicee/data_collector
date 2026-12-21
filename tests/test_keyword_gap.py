@@ -196,6 +196,26 @@ def test_event_decision_goes_to_calendar_and_mutes_only_temporarily():
             S.THEMES_DIR = old
 
 
+def test_shelved_terms_return_only_when_linked_to_hot_groups_after_cooldown():
+    from event_rules import theme_adjust as A, review_server as S
+    with _tmp_manual_files():
+        old, S.THEMES_DIR = S.THEMES_DIR, Path(tempfile.mkdtemp())
+        try:
+            assert S.decide({"kind": "關鍵字", "key": "庫藏股", "decision": "事件", "date": "2026-11-23", "stocks": ["2330"]})["ok"] and len(A.load_events()) == 1
+            assert S.decide({"kind": "回補", "key": "庫藏股", "decision": "備查"})["ok"] and A.load_events() == []      # 事件改判備查：行事曆上那列拿掉
+            assert S.batch({"decision": "備查", "items": [{"key": "降評"}]})["n"] == 1
+            dec, now = A.Decisions(), pd.Timestamp.now()
+            assert set(dec.shelved_terms()) == {"庫藏股", "降評"} and not {"庫藏股", "降評"} & dec.noise_terms(now + pd.Timedelta(days=400))   # 備查不是雜訊
+            out = pd.DataFrame({"話題": ["庫藏股", "降評", "玻纖布"], "近5日在上榜族群的檔數": [3, 3, 0]})
+            assert list(K.apply_shelved(out, now + pd.Timedelta(days=3))["話題"]) == ["玻纖布"]                                   # 冷卻期內：再熱也不列
+            late = K.apply_shelved(out.assign(近5日在上榜族群的檔數=[3, 1, 0]), now + pd.Timedelta(days=A.EVENT_MUTE_DAYS + 1))
+            assert list(late["話題"]) == ["庫藏股", "玻纖布"] and list(late["備查再現"]) == [True, False]                          # 冷卻期後：和上榜族群有關的才回來
+            row = dec.latest("關鍵字")[("關鍵字", "庫藏股")]
+            assert not S._event_expired(row, now) and S._event_expired(row, now.normalize() + pd.Timedelta(days=A.EVENT_MUTE_DAYS + 1))
+        finally:
+            S.THEMES_DIR = old
+
+
 def test_event_link_connects_member_events_and_recalls_recorded_events():
     from event_rules import theme_adjust as A, event_link as L, event_calendar as C
     with _tmp_manual_files():
