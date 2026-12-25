@@ -36,12 +36,15 @@ data_collector/
 
 ## 📁 taifex/ — 期交所每日成交
 
-期交所每日期貨 + 選擇權成交資料 (CSV)。**每天 06:00 自動下載 + 同步 Google Drive**。
+期交所每日期貨 + 選擇權每筆成交資料 (CSV)。**每天 06:00 自動下載 + 同步 Google Drive**。
+
+來源是期交所 OpenAPI (`openapi.taifex.com.tw/v1/TimeAndSalesData`、`OptionsTimeAndSalesData`)：2026-12-25 起期交所網站掛上 Cloudflare 挑戰，原本的 zip 抓不到。檔名與內容格式照舊 (與原 CSV 逐位元組相同)。OpenAPI 只留最新一個交易日、更新時間約 06:30 後，所以腳本會等到資料更新 (最晚約 10:00)，抓不到就經 `run_with_alert.sh` 告警 (心跳 `taifex_daily`)；漏掉的日子只能用 FinMind 逐筆補。
 
 | 檔案 | 用途 |
 |---|---|
-| `download_taifex_daily.py` | 下載前一交易日期貨 (`Daily_*.csv`) 與選擇權 (`OptionsDaily_*.csv`)，遇假日自動往前回溯 |
-| `run_taifex_daily.sh` | cron 啟動腳本：下載 → 呼叫備份同步 (stdout 導 /dev/null 避免 log 重複) |
+| `download_taifex_daily.py` | 從 OpenAPI 下載最新一個交易日的期貨 (`Daily_*.csv`) 與選擇權 (`OptionsDaily_*.csv`)，轉回原 CSV 格式；還沒更新就每 10 分鐘重抓 |
+| `run_taifex_daily.sh` | cron 啟動腳本：下載 (失敗告警) → 呼叫備份同步 |
+| `test_download_taifex_daily.py` | 單元測試：`cd taifex && ../.venv/bin/python -m unittest test_download_taifex_daily` |
 | `backup_taifex_to_gdrive.sh` | rclone 將 `/mnt/d/Taifex/` 同步到 `gdrive:Taifex/` (增量，不刪雲端) |
 | `taifex_download.log` / `taifex_backup.log` | 下載 / 備份日誌 |
 
