@@ -32,6 +32,8 @@ import requests
 from dotenv import dotenv_values
 
 BASE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE_DIR.parent))
+from common.trading_day import filter_open_days  # noqa: E402
 URL = "https://api.finmindtrade.com/api/v4/data"
 OUT_ROOT = Path("/mnt/d/finmind_data")
 LOG_FILE = BASE_DIR / "download_tick_by_stock.log"
@@ -258,7 +260,7 @@ def main():
     else:
         s = datetime.strptime(args.start, "%Y-%m-%d").date()
         e = datetime.strptime(args.end, "%Y-%m-%d").date()
-        days = weekday_dates(s, e, args.reverse)
+        days = filter_open_days(weekday_dates(s, e, args.reverse), log)     # 休市日不打 API
 
     fail_state = [0]
     log(f"==== by-stock 下載 {args.dataset} | {len(days)} 日 × {len(codes)} 股 | "

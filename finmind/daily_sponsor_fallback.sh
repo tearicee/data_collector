@@ -44,6 +44,9 @@ fi
 START=$(date -d "$WINDOW_DAYS days ago" +%F)
 END=$(date +%F)
 echo "$(ts) [START] $DS 逐單位下載 視窗 $START~$END ($SCRIPT)" >> "$LOG_FILE"
-"$PY" "$DIR/$SCRIPT" --dataset "$DS" --start "$START" --end "$END" --reverse \
+# 經 run_with_alert：下載器以非 0 結束 (有日子抓失敗、分點資料對不上日成交、熔斷) 就發 Discord 告警，
+# 並寫心跳 finmind_<dataset>。休市日由下載器自己判斷後跳過 (common/trading_day.py)，不打 API。
+/home/tearicee/data_collector/common/run_with_alert.sh --once-per-day "finmind_${DS}" -- \
+    "$PY" "$DIR/$SCRIPT" --dataset "$DS" --start "$START" --end "$END" --reverse \
     --blackout "$BLACKOUT" >> "$LOG_FILE" 2>&1
 echo "$(ts) [DONE] $DS rc=$?" >> "$LOG_FILE"
