@@ -17,7 +17,8 @@
   新關鍵字_最新.csv / .parquet     當次結果 (一個話題一列)
   (檢視頁面的決定會回頭影響偵測：雜訊永久不列、事件靜音 14 天、備查只有和上榜族群有關時才再列)
   新關鍵字_歷史.parquet            逐日累積 (同一 asof 重跑會覆寫該日)
-  新關鍵字泡泡圖.html              橫軸=熱度倍數、縱軸=連結個股近 3 日平均漲幅、大小=近期篇數、顏色=全新詞/既有題材
+  新關鍵字泡泡圖.html              大小=近期篇數 (討論熱度)、縱軸=熱度倍數 (討論度增幅)、顏色=連結個股近 3 日漲跌 (紅漲綠跌)、橫軸=同一個漲跌幅
+                                   (使用者 2026-12-25 指定大小、縱軸、顏色；橫軸未指定，用漲跌幅讓紅綠各在一邊)
 用法：python -m event_rules.keyword_emergence [--asof 2026-12-17] [--no-html]
       python -m event_rules.keyword_emergence --backfill-from 2026-10-19 [--backfill-to 2026-12-16]
           回補：逐個交易日重跑偵測，連到 ≥2 檔的話題存到 新關鍵字_回補.parquet (不動 最新/歷史/泡泡圖)，
@@ -243,12 +244,13 @@ def add_prices(out: pd.DataFrame, asof: pd.Timestamp, names: dict) -> pd.DataFra
 
 
 # ---------------------------------------------------------------- 泡泡圖 (單一 HTML 檔，無外部相依)
+BUBBLE_FLAT_PCT, BUBBLE_STRONG_PCT = 1, 5           # 泡泡顏色：連結個股近 3 日平均漲跌在 ±1% 內算持平 (灰)，≥5% 用深紅／深綠
 HTML_TMPL = r"""<!DOCTYPE html>
 <html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>新關鍵字泡泡圖 __ASOF__</title>
 <style>
-.viz-root{color-scheme:light;--surface-1:#ffffff;--surface-2:#f6f6f6;--text-primary:#191919;--text-secondary:#666666;--grid:#e4e4e4;--series-1:#257de0;--series-2:#f47230;--series-3:#00b894;--zero:#9c9c9c}
-@media (prefers-color-scheme:dark){.viz-root{color-scheme:dark;--surface-1:#191919;--surface-2:#242424;--text-primary:#efefef;--text-secondary:#9c9c9c;--grid:#333333;--series-1:#338ced;--series-2:#e76624;--series-3:#00a888;--zero:#6a6a6a}}
+.viz-root{color-scheme:light;--surface-1:#ffffff;--surface-2:#f6f6f6;--text-primary:#191919;--text-secondary:#666666;--grid:#e4e4e4;--series-1:#257de0;--up-2:#c62828;--up-1:#ef8a80;--dn-2:#1b8a3c;--dn-1:#86cf9b;--flat:#a8a8a8;--zero:#9c9c9c}
+@media (prefers-color-scheme:dark){.viz-root{color-scheme:dark;--surface-1:#191919;--surface-2:#242424;--text-primary:#efefef;--text-secondary:#9c9c9c;--grid:#333333;--series-1:#338ced;--up-2:#ef5350;--up-1:#a84a48;--dn-2:#35b35a;--dn-1:#2f7745;--flat:#777777;--zero:#6a6a6a}}
 html,body{margin:0;background:var(--surface-1)}
 .viz-root{background:var(--surface-1);color:var(--text-primary);font:14px/1.5 system-ui,"Noto Sans TC","Microsoft JhengHei",sans-serif;padding:20px 24px 40px;max-width:1180px;margin:0 auto}
 h1{font-size:20px;margin:0 0 2px}.sub{color:var(--text-secondary);margin:0 0 14px;font-size:13px}
@@ -268,10 +270,10 @@ td .dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right
 .note{color:var(--text-secondary);font-size:12px;margin-top:14px}
 </style></head><body><div class="viz-root">
 <h1>新關鍵字泡泡圖</h1>
-<p class="sub">__ASOF__ 為止近 __RECENT__ 天的標題用詞，相對之前 __BASE__ 天暴增者。股價到 __PXDAY__。泡泡越右＝越突然，越上＝連結個股近 3 日漲越多，越大＝報導越多。點泡泡可跳到下方表格的那一列。</p>
-<div class="legend"><span><i style="background:var(--series-1)"></i>全新詞（不在題材詞庫）</span><span><i style="background:var(--series-3)"></i>既有題材出現新詞</span><span><i style="background:var(--series-2)"></i>既有題材升溫</span>
+<p class="sub">__ASOF__ 為止近 __RECENT__ 天的標題用詞，相對之前 __BASE__ 天暴增者。股價到 __PXDAY__。泡泡越大＝討論越多（近期篇數），越上＝討論度增幅越大（熱度倍數），紅＝題材內個股上漲、綠＝下跌（越右漲越多）。點泡泡可跳到下方表格的那一列。</p>
+<div class="legend"><span><i style="background:var(--up-2)"></i>個股近 3 日漲 ≥__STRONG__%</span><span><i style="background:var(--up-1)"></i>小漲</span><span><i style="background:var(--flat)"></i>持平（±__FLAT__% 內）</span><span><i style="background:var(--dn-1)"></i>小跌</span><span><i style="background:var(--dn-2)"></i>跌 ≥__STRONG__%</span><span style="color:var(--text-secondary)">泡泡大小＝近期篇數</span>
 <label><input type="checkbox" id="onlyNew"> 只看含新詞的</label></div>
-<svg id="chart" viewBox="0 0 1100 560" role="img" aria-label="新關鍵字泡泡圖：橫軸熱度倍數、縱軸連結個股近3日平均漲幅"></svg>
+<svg id="chart" viewBox="0 0 1100 560" role="img" aria-label="新關鍵字泡泡圖：縱軸熱度倍數、橫軸連結個股近3日平均漲幅、大小為近期篇數、紅漲綠跌"></svg>
 <div id="tip"></div>
 <table id="tbl"><thead><tr><th>話題</th><th>類別／對應題材</th><th class="n">近期篇數</th><th class="n">熱度倍數</th><th class="n">個股近3日</th><th>連結個股（近 3 日漲幅）</th><th>標題例</th></tr></thead><tbody></tbody></table>
 <p class="note">只連到 1 檔或沒有連到個股的話題（個股事件、總經政治）只列在表格、不畫泡泡。倍數的分母是之前 __BASE__ 天的日均篇數（全新詞以每日 __FLOOR__ 篇計）。連結個股＝標題同時出現該詞與股名，只代表「一起被報導」，不代表已確認屬於該題材。</p>
@@ -280,7 +282,9 @@ const DATA = __DATA__;
 const svg = document.getElementById('chart'), tip = document.getElementById('tip'), NS = 'http://www.w3.org/2000/svg';
 const W = 1100, H = 560, M = {l: 64, r: 30, t: 16, b: 52};
 const el = (n, a, p) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); (p || svg).appendChild(e); return e; };
-const col = d => d.cat === '全新詞' ? 'var(--series-1)' : (d.cat === '既有題材出現新詞' ? 'var(--series-3)' : 'var(--series-2)');
+// 顏色＝題材內連結個股近 3 日平均漲跌 (台股慣例：紅漲綠跌)；±FLAT% 內算持平，≥STRONG% 用深色
+const FLAT = __FLAT__, STRONG = __STRONG__;
+const col = d => d.y == null || Math.abs(d.y) < FLAT ? 'var(--flat)' : (d.y > 0 ? (d.y >= STRONG ? 'var(--up-2)' : 'var(--up-1)') : (d.y <= -STRONG ? 'var(--dn-2)' : 'var(--dn-1)'));
 function row(k, v) { const d = document.createElement('div'); const s = document.createElement('span'); s.className = 'k'; s.textContent = k + '　'; d.appendChild(s); d.appendChild(document.createTextNode(v)); return d; }
 function showTip(d, ev) {
   tip.replaceChildren(); const b = document.createElement('b'); b.textContent = d.term; tip.appendChild(b);
@@ -308,26 +312,27 @@ function draw() {
   svg.replaceChildren();
   const only = document.getElementById('onlyNew').checked;
   const pts = DATA.filter(d => d.y != null && d.ns >= __PLOTMIN__ && (!only || d.cat !== '既有題材升溫'));
-  const xs = pts.map(d => Math.log10(d.ratio)), ys = pts.map(d => d.y);
-  const x0 = Math.min(Math.log10(5), ...xs) - 0.05, x1 = Math.max(1.5, ...xs) + 0.1;
-  const yA = Math.max(4, ...ys.map(Math.abs)) * 1.15, y0 = Math.min(-2, Math.min(0, ...ys) * 1.2), y1 = Math.max(yA, 4);
-  const X = v => M.l + (Math.log10(v) - x0) / (x1 - x0) * (W - M.l - M.r), Y = v => H - M.b - (v - y0) / (y1 - y0) * (H - M.t - M.b);
+  // 橫軸＝連結個股近 3 日平均漲幅 (線性，0 在中間)；縱軸＝熱度倍數 (討論度增幅，對數刻度)
+  const ys = pts.map(d => Math.log10(d.ratio)), xs = pts.map(d => d.y);
+  const y0 = Math.min(Math.log10(5), ...ys) - 0.05, y1 = Math.max(1.5, ...ys) + 0.12;
+  const xA = Math.max(4, ...xs.map(Math.abs)) * 1.12, x0 = -xA, x1 = xA;
+  const X = v => M.l + (v - x0) / (x1 - x0) * (W - M.l - M.r), Y = v => H - M.b - (Math.log10(v) - y0) / (y1 - y0) * (H - M.t - M.b);
   const nMax = Math.max(...pts.map(d => d.n), 1), Rr = n => 7 + 30 * Math.sqrt(n / nMax);
-  for (const t of [5, 10, 20, 50, 100, 200, 500, 1000]) if (Math.log10(t) >= x0 && Math.log10(t) <= x1) {
-    el('line', {x1: X(t), x2: X(t), y1: M.t, y2: H - M.b, class: 'grid'}); el('text', {x: X(t), y: H - M.b + 18, 'text-anchor': 'middle', class: 'tick'}).textContent = t + '×'; }
-  const step = (y1 - y0) > 24 ? 5 : 2;
-  for (let v = Math.ceil(y0 / step) * step; v <= y1; v += step) { el('line', {x1: M.l, x2: W - M.r, y1: Y(v), y2: Y(v), class: v === 0 ? 'zero' : 'grid'}); el('text', {x: M.l - 8, y: Y(v) + 4, 'text-anchor': 'end', class: 'tick'}).textContent = (v > 0 ? '+' : '') + v + '%'; }
-  el('text', {x: (M.l + W - M.r) / 2, y: H - 8, 'text-anchor': 'middle', class: 'tick'}).textContent = '熱度倍數（近期日均篇數 ÷ 之前的日均，對數刻度）';
-  const yl = el('text', {x: 16, y: (M.t + H - M.b) / 2, 'text-anchor': 'middle', class: 'tick', transform: 'rotate(-90 16 ' + (M.t + H - M.b) / 2 + ')'}); yl.textContent = '連結個股近 3 日平均漲幅';
+  for (const t of [5, 10, 20, 50, 100, 200, 500, 1000]) if (Math.log10(t) >= y0 && Math.log10(t) <= y1) {
+    el('line', {x1: M.l, x2: W - M.r, y1: Y(t), y2: Y(t), class: 'grid'}); el('text', {x: M.l - 8, y: Y(t) + 4, 'text-anchor': 'end', class: 'tick'}).textContent = t + '×'; }
+  const step = xA > 24 ? 10 : (xA > 12 ? 5 : 2);
+  for (let v = Math.ceil(x0 / step) * step; v <= x1; v += step) { el('line', {x1: X(v), x2: X(v), y1: M.t, y2: H - M.b, class: v === 0 ? 'zero' : 'grid'}); el('text', {x: X(v), y: H - M.b + 18, 'text-anchor': 'middle', class: 'tick'}).textContent = (v > 0 ? '+' : '') + v + '%'; }
+  el('text', {x: (M.l + W - M.r) / 2, y: H - 8, 'text-anchor': 'middle', class: 'tick'}).textContent = '題材內連結個股近 3 日平均漲幅（左跌右漲）';
+  const yl = el('text', {x: 16, y: (M.t + H - M.b) / 2, 'text-anchor': 'middle', class: 'tick', transform: 'rotate(-90 16 ' + (M.t + H - M.b) / 2 + ')'}); yl.textContent = '討論度增幅：熱度倍數（近期日均篇數 ÷ 之前的日均，對數刻度）';
   const order = pts.slice().sort((a, b) => b.n - a.n), placed = [];
   for (const d of order) {
-    const c = el('circle', {cx: X(d.ratio), cy: Y(d.y), r: Rr(d.n), fill: col(d), class: 'bubble', tabindex: 0, 'aria-label': d.term + '：' + d.n + ' 篇、' + d.ratio + ' 倍、個股近3日 ' + d.y + '%'});
+    const c = el('circle', {cx: X(d.y), cy: Y(d.ratio), r: Rr(d.n), fill: col(d), class: 'bubble', tabindex: 0, 'aria-label': d.term + '：' + d.n + ' 篇、' + d.ratio + ' 倍、個股近3日 ' + d.y + '%'});
     c.addEventListener('pointermove', e => showTip(d, e)); c.addEventListener('pointerleave', () => tip.style.display = 'none');
     c.addEventListener('focus', () => { const b = c.getBoundingClientRect(); showTip(d, {clientX: b.right, clientY: b.top}); }); c.addEventListener('blur', () => tip.style.display = 'none');
     c.addEventListener('click', () => goRow(d)); c.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goRow(d); } });
   }
   for (const d of order) {                       // 直接標籤：由大到小放，會撞到已放的就不標 (留給滑鼠與表格)
-    const w = d.term.length * 13 + 6, x = X(d.ratio), y = Y(d.y) - Rr(d.n) - 4, box = [x - w / 2, y - 13, x + w / 2, y + 3];
+    const w = d.term.length * 13 + 6, x = X(d.y), y = Y(d.ratio) - Rr(d.n) - 4, box = [x - w / 2, y - 13, x + w / 2, y + 3];
     if (box[0] < M.l || box[2] > W - 4 || box[1] < 2) continue;
     if (placed.some(b => !(box[2] < b[0] || box[0] > b[2] || box[3] < b[1] || box[1] > b[3]))) continue;
     placed.push(box); el('text', {x: x, y: y, 'text-anchor': 'middle', class: 'lab'}).textContent = d.term;
@@ -356,7 +361,7 @@ def write_html(out: pd.DataFrame, asof: pd.Timestamp, path: Path) -> None:
                      "ns": len([c for c in r.連結個股.split(",") if c]), "nomap": r.未有題材的個股, "prof": r.法說相符未報導名稱, "head": r.標題例.split(" | ")[-1][:80], "link": link})
     page = (HTML_TMPL.replace("__DATA__", json.dumps(data, ensure_ascii=False).replace("</", "<\\/"))
             .replace("__ASOF__", html.escape(f"{asof:%Y-%m-%d %H:%M}")).replace("__RECENT__", str(RECENT_DAYS)).replace("__BASE__", str(BASE_DAYS))
-            .replace("__FLOOR__", str(BASE_FLOOR)).replace("__PLOTMIN__", str(PLOT_MIN_STOCKS)).replace("__PXDAY__", html.escape(str(out["股價資料日"].iloc[0]) if len(out) else "")))
+            .replace("__FLOOR__", str(BASE_FLOOR)).replace("__FLAT__", str(BUBBLE_FLAT_PCT)).replace("__STRONG__", str(BUBBLE_STRONG_PCT)).replace("__PLOTMIN__", str(PLOT_MIN_STOCKS)).replace("__PXDAY__", html.escape(str(out["股價資料日"].iloc[0]) if len(out) else "")))
     path.write_text(page, encoding="utf-8")
 
 
